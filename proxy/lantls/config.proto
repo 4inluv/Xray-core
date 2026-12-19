@@ -1,0 +1,42 @@
+syntax = "proto3";
+
+package xray.proxy.lantls;
+option csharp_namespace = "Xray.Proxy.Lantls";
+option go_package = "github.com/xtls/xray-core/proxy/lantls";
+option java_package = "com.xray.proxy.lantls";
+option java_multiple_files = true;
+
+// ClientConfig is the configuration of the lantls outbound.
+//
+// lantls is a private single-user protocol: a TLS 1.3 session
+// (Chrome-shaped ClientHello, post-quantum hybrid key exchange)
+// carrying Ed25519 device authentication bound to the TLS
+// exporter, a per-deployment derived wire format, multiplexed
+// streams and native UDP associations.
+//
+// Key material may be given inline (device_private_key as PKCS#8
+// PEM, master_secret as base64) or by file path; the inline form
+// wins when both are set. Exactly one form must be complete.
+message ClientConfig {
+  // Server endpoint, e.g. "see-sg.uforget.me".
+  string address = 1;
+  uint32 port = 2;
+  // TLS server name (SNI and certificate verification name).
+  // Defaults to address when empty.
+  string server_name = 3;
+  // Deployment identifier deriving the wire format; "" and "jp"
+  // select the undeployed (identity) derivation.
+  string deployment_id = 4;
+  // Device identity registered on the server.
+  int32 device_id = 5;
+  // Ed25519 device private key, PKCS#8 PEM, inline.
+  string device_private_key = 6;
+  // Path to the device private key file (PKCS#8 PEM).
+  string device_private_key_file = 7;
+  // Deployment master secret, base64 (32 bytes decoded), inline.
+  string master_secret = 8;
+  // Path to the master secret file (base64 contents).
+  string master_secret_file = 9;
+  // ClientHello fingerprint: "chrome" (default) or "go".
+  string fingerprint = 10;
+}

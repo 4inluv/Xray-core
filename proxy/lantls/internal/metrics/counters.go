@@ -1,0 +1,479 @@
+package metrics
+
+import "sync/atomic"
+
+// Counters contains process-wide metrics.
+//
+// Counters must not be copied after first use.
+// Use *Counters throughout the application.
+//
+// All fields are private to ensure that updates go through
+// atomic operations.
+type Counters struct {
+	// Connection metrics.
+	acceptedConnections atomic.Uint64
+	rejectedConnections atomic.Uint64
+	fallbackConnections atomic.Uint64
+	activeConnections   atomic.Int64
+
+	// Authentication metrics.
+	authenticationSuccesses atomic.Uint64
+	authenticationFailures  atomic.Uint64
+
+	nonceReplays atomic.Uint64
+
+	// Session metrics.
+	sessionsOpened  atomic.Uint64
+	sessionsClosed  atomic.Uint64
+	sessionsExpired atomic.Uint64
+	activeSessions  atomic.Int64
+
+	// Stream metrics.
+	streamsOpened atomic.Uint64
+	streamsClosed atomic.Uint64
+	streamsReset  atomic.Uint64
+	activeStreams atomic.Int64
+
+	// Frame metrics.
+	framesReceived atomic.Uint64
+	framesSent     atomic.Uint64
+	protocolErrors atomic.Uint64
+
+	// Traffic metrics.
+	bytesReceived atomic.Uint64
+	bytesSent     atomic.Uint64
+
+	// UDP metrics.
+	udpDatagramsReceived atomic.Uint64
+	udpDatagramsSent     atomic.Uint64
+	udpDatagramsDropped  atomic.Uint64
+
+	// Padding metrics.
+	paddingFramesSent atomic.Uint64
+	paddingBytesSent  atomic.Uint64
+
+	// Heartbeat metrics.
+	heartbeatsSent     atomic.Uint64
+	heartbeatsReceived atomic.Uint64
+	heartbeatFailures  atomic.Uint64
+}
+
+// Snapshot represents a point-in-time metrics snapshot.
+//
+// Individual fields are atomically loaded. The complete snapshot
+// is not a globally transactional view: concurrent updates may
+// occur between individual field reads.
+type Snapshot struct {
+	// Connection metrics.
+	AcceptedConnections uint64 `json:"accepted_connections"`
+	RejectedConnections uint64 `json:"rejected_connections"`
+	FallbackConnections uint64 `json:"fallback_connections"`
+	ActiveConnections   int64  `json:"active_connections"`
+
+	// Authentication metrics.
+	AuthenticationSuccesses uint64 `json:"authentication_successes"`
+	AuthenticationFailures  uint64 `json:"authentication_failures"`
+	NonceReplays            uint64 `json:"nonce_replays"`
+
+	// Session metrics.
+	SessionsOpened  uint64 `json:"sessions_opened"`
+	SessionsClosed  uint64 `json:"sessions_closed"`
+	SessionsExpired uint64 `json:"sessions_expired"`
+	ActiveSessions  int64  `json:"active_sessions"`
+
+	// Stream metrics.
+	StreamsOpened uint64 `json:"streams_opened"`
+	StreamsClosed uint64 `json:"streams_closed"`
+	StreamsReset  uint64 `json:"streams_reset"`
+	ActiveStreams int64  `json:"active_streams"`
+
+	// Frame metrics.
+	FramesReceived uint64 `json:"frames_received"`
+	FramesSent     uint64 `json:"frames_sent"`
+	ProtocolErrors uint64 `json:"protocol_errors"`
+
+	// Traffic metrics.
+	BytesReceived uint64 `json:"bytes_received"`
+
+	BytesSent uint64 `json:"bytes_sent"`
+
+	// UDP metrics.
+	UDPDatagramsReceived uint64 `json:"udp_datagrams_received"`
+	UDPDatagramsSent     uint64 `json:"udp_datagrams_sent"`
+	UDPDatagramsDropped  uint64 `json:"udp_datagrams_dropped"`
+
+	// Padding metrics.
+	PaddingFramesSent uint64 `json:"padding_frames_sent"`
+	PaddingBytesSent  uint64 `json:"padding_bytes_sent"`
+
+	// Heartbeat metrics.
+	HeartbeatsSent     uint64 `json:"heartbeats_sent"`
+	HeartbeatsReceived uint64 `json:"heartbeats_received"`
+	HeartbeatFailures  uint64 `json:"heartbeat_failures"`
+}
+
+// maxInt64 is the maximum representable signed 64-bit integer.
+const maxInt64 = int64(^uint64(0) >> 1)
+
+// increment increments a counter if the receiver is not nil.
+func increment(counter *atomic.Uint64) {
+	counter.Add(1)
+}
+
+// addCounter adds n to a counter.
+func addCounter(counter *atomic.Uint64, n uint64) {
+	if n == 0 {
+		return
+	}
+
+	counter.Add(n)
+}
+
+// adjustGauge adjusts a non-negative gauge.
+//
+// The result is clamped to [0, MaxInt64].
+
+// This avoids negative active-resource counts when cleanup
+// operations race with shutdown or duplicate callbacks.
+func adjustGauge(
+	gauge *atomic.Int64,
+	delta int64,
+) {
+	if delta == 0 {
+		return
+	}
+
+	for {
+		current := gauge.Load()
+
+		var next int64
+
+		switch {
+		case delta > 0:
+			if current > maxInt64-delta {
+				next = maxInt64
+			} else {
+				next = current + delta
+			}
+
+		case delta < 0:
+			if delta == -maxInt64-1 {
+				next = 0
+			} else if current < -delta {
+				next = 0
+			} else {
+				next = current + delta
+			}
+		}
+
+		if gauge.CompareAndSwap(current, next) {
+			return
+		}
+
+	}
+}
+
+// IncAcceptedConnections records an accepted TCP connection.
+func (c *Counters) IncAcceptedConnections() {
+	if c == nil {
+		return
+	}
+
+	increment(&c.acceptedConnections)
+}
+
+// IncRejectedConnections records a rejected connection.
+func (c *Counters) IncRejectedConnections() {
+	if c == nil {
+		return
+	}
+
+	increment(&c.rejectedConnections)
+}
+
+// IncFallbackConnections records a connection switched to fallback.
+func (c *Counters) IncFallbackConnections() {
+	if c == nil {
+		return
+	}
+
+	increment(&c.fallbackConnections)
+}
+
+// AddActiveConnections adjusts the active connection gauge.
+func (c *Counters) AddActiveConnections(delta int64) {
+	if c == nil {
+		return
+	}
+
+	adjustGauge(&c.activeConnections, delta)
+
+}
+
+// IncAuthenticationSuccesses records a successful authentication.
+func (c *Counters) IncAuthenticationSuccesses() {
+	if c == nil {
+		return
+	}
+
+	increment(&c.authenticationSuccesses)
+}
+
+// IncAuthenticationFailures records a failed authentication.
+func (c *Counters) IncAuthenticationFailures() {
+	if c == nil {
+		return
+	}
+
+	increment(&c.authenticationFailures)
+}
+
+// IncNonceReplays records a detected nonce replay.
+func (c *Counters) IncNonceReplays() {
+	if c == nil {
+		return
+	}
+
+	increment(&c.nonceReplays)
+}
+
+// IncSessionsOpened records a newly established session.
+func (c *Counters) IncSessionsOpened() {
+	if c == nil {
+		return
+	}
+
+	increment(&c.sessionsOpened)
+}
+
+// IncSessionsClosed records a terminated session.
+func (c *Counters) IncSessionsClosed() {
+	if c == nil {
+		return
+	}
+
+	increment(&c.sessionsClosed)
+}
+
+// IncSessionsExpired records a session closed because of its lifetime.
+func (c *Counters) IncSessionsExpired() {
+	if c == nil {
+		return
+	}
+
+	increment(&c.sessionsExpired)
+}
+
+// AddActiveSessions adjusts the active session gauge.
+func (c *Counters) AddActiveSessions(delta int64) {
+	if c == nil {
+		return
+	}
+
+	adjustGauge(&c.activeSessions, delta)
+}
+
+// IncStreamsOpened records a newly established logical stream.
+func (c *Counters) IncStreamsOpened() {
+	if c == nil {
+		return
+	}
+
+	increment(&c.streamsOpened)
+}
+
+// IncStreamsClosed records a normally closed logical stream.
+func (c *Counters) IncStreamsClosed() {
+	if c == nil {
+		return
+	}
+
+	increment(&c.streamsClosed)
+}
+
+// IncStreamsReset records a stream terminated by RST.
+func (c *Counters) IncStreamsReset() {
+	if c == nil {
+		return
+	}
+
+	increment(&c.streamsReset)
+}
+
+// AddActiveStreams adjusts the active stream gauge.
+func (c *Counters) AddActiveStreams(delta int64) {
+	if c == nil {
+		return
+	}
+
+	adjustGauge(&c.activeStreams, delta)
+}
+
+// IncFramesReceived records an incoming protocol frame.
+func (c *Counters) IncFramesReceived() {
+	if c == nil {
+		return
+	}
+
+	increment(&c.framesReceived)
+}
+
+// IncFramesSent records an outgoing protocol frame.
+
+func (c *Counters) IncFramesSent() {
+	if c == nil {
+		return
+	}
+
+	increment(&c.framesSent)
+}
+
+// IncProtocolErrors records a malformed or invalid protocol frame.
+func (c *Counters) IncProtocolErrors() {
+	if c == nil {
+		return
+	}
+
+	increment(&c.protocolErrors)
+}
+
+// AddBytesReceived adds received traffic bytes.
+func (c *Counters) AddBytesReceived(n uint64) {
+	if c == nil {
+		return
+	}
+
+	addCounter(&c.bytesReceived, n)
+}
+
+// AddBytesSent adds transmitted traffic bytes.
+func (c *Counters) AddBytesSent(n uint64) {
+	if c == nil {
+		return
+	}
+
+	addCounter(&c.bytesSent, n)
+}
+
+// IncUDPDatagramsReceived records an incoming UDP datagram.
+func (c *Counters) IncUDPDatagramsReceived() {
+
+	if c == nil {
+		return
+	}
+
+	increment(&c.udpDatagramsReceived)
+}
+
+// IncUDPDatagramsSent records an outgoing UDP datagram.
+func (c *Counters) IncUDPDatagramsSent() {
+	if c == nil {
+		return
+	}
+
+	increment(&c.udpDatagramsSent)
+}
+
+// IncUDPDatagramsDropped records a dropped UDP datagram.
+func (c *Counters) IncUDPDatagramsDropped() {
+	if c == nil {
+		return
+	}
+
+	increment(&c.udpDatagramsDropped)
+}
+
+// IncPaddingFramesSent records an outgoing Waste frame.
+func (c *Counters) IncPaddingFramesSent() {
+	if c == nil {
+		return
+	}
+
+	increment(&c.paddingFramesSent)
+}
+
+// AddPaddingBytesSent adds transmitted padding bytes.
+func (c *Counters) AddPaddingBytesSent(n uint64) {
+	if c == nil {
+
+		return
+	}
+
+	addCounter(&c.paddingBytesSent, n)
+}
+
+// IncHeartbeatsSent records an outgoing heartbeat request.
+func (c *Counters) IncHeartbeatsSent() {
+	if c == nil {
+		return
+	}
+
+	increment(&c.heartbeatsSent)
+}
+
+// IncHeartbeatsReceived records an incoming heartbeat response.
+func (c *Counters) IncHeartbeatsReceived() {
+	if c == nil {
+		return
+	}
+
+	increment(&c.heartbeatsReceived)
+}
+
+// IncHeartbeatFailures records a heartbeat timeout or failure.
+func (c *Counters) IncHeartbeatFailures() {
+	if c == nil {
+		return
+	}
+
+	increment(&c.heartbeatFailures)
+}
+
+// Snapshot returns the current metrics snapshot.
+//
+// A nil receiver returns a zero-valued snapshot.
+func (c *Counters) Snapshot() Snapshot {
+
+	if c == nil {
+		return Snapshot{}
+	}
+
+	return Snapshot{
+		AcceptedConnections: c.acceptedConnections.Load(),
+		RejectedConnections: c.rejectedConnections.Load(),
+		FallbackConnections: c.fallbackConnections.Load(),
+		ActiveConnections:   c.activeConnections.Load(),
+
+		AuthenticationSuccesses: c.authenticationSuccesses.Load(),
+		AuthenticationFailures:  c.authenticationFailures.Load(),
+		NonceReplays:            c.nonceReplays.Load(),
+
+		SessionsOpened:  c.sessionsOpened.Load(),
+		SessionsClosed:  c.sessionsClosed.Load(),
+		SessionsExpired: c.sessionsExpired.Load(),
+		ActiveSessions:  c.activeSessions.Load(),
+
+		StreamsOpened: c.streamsOpened.Load(),
+		StreamsClosed: c.streamsClosed.Load(),
+		StreamsReset:  c.streamsReset.Load(),
+		ActiveStreams: c.activeStreams.Load(),
+
+		FramesReceived: c.framesReceived.Load(),
+		FramesSent:     c.framesSent.Load(),
+		ProtocolErrors: c.protocolErrors.Load(),
+
+		BytesReceived: c.bytesReceived.Load(),
+		BytesSent:     c.bytesSent.Load(),
+
+		UDPDatagramsReceived: c.udpDatagramsReceived.Load(),
+		UDPDatagramsSent:     c.udpDatagramsSent.Load(),
+		UDPDatagramsDropped:  c.udpDatagramsDropped.Load(),
+
+		PaddingFramesSent: c.paddingFramesSent.Load(),
+		PaddingBytesSent:  c.paddingBytesSent.Load(),
+
+		HeartbeatsSent:     c.heartbeatsSent.Load(),
+		HeartbeatsReceived: c.heartbeatsReceived.Load(),
+		HeartbeatFailures:  c.heartbeatFailures.Load(),
+	}
+}
