@@ -54,6 +54,14 @@ type Client struct {
 
 	udpMu      sync.Mutex
 	udpManager *lsession.UDPManager
+	// udpSession is the pool session udpManager is bound to. A
+	// UDPManager multiplexes over exactly one session, and
+	// sessions age out (Session.Healthy turns false at
+	// maxLifetime or on close), so the cached manager must be
+	// rebuilt once its session is no longer healthy; caching it
+	// for the life of the Client would break all UDP traffic
+	// after the first session rotation.
+	udpSession *lsession.Session
 }
 
 // NewClient creates a new lantls outbound handler.
@@ -322,8 +330,18 @@ func (c *Client) udpMgr(pool *lsession.SessionPool) (*lsession.UDPManager, error
 	c.udpMu.Lock()
 	defer c.udpMu.Unlock()
 
-	if c.udpManager != nil {
+	if c.udpManager != nil && c.udpSession != nil && c.udpSession.Healthy() {
 		return c.udpManager, nil
+	}
+
+	// The cached manager's session rotated out or closed (or
+	// there is no manager yet). Its associations are bound to
+	// that session and can no longer carry traffic, so retire
+	// the manager and bind a fresh one to a healthy session.
+	if c.udpManager != nil {
+		_ = c.udpManager.Close()
+		c.udpManager = nil
+		c.udpSession = nil
 	}
 
 	sess, err := pool.SelectSession()
@@ -337,6 +355,7 @@ func (c *Client) udpMgr(pool *lsession.SessionPool) (*lsession.UDPManager, error
 	}
 
 	c.udpManager = manager
+	c.udpSession = sess
 	return manager, nil
 }
 
