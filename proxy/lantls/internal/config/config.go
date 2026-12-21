@@ -255,7 +255,6 @@ func resolveServerPaths(cfg *ServerConfig, baseDir string) error {
 		baseDir,
 		cfg.MasterSecretFile,
 	); err != nil {
-
 		return err
 	}
 

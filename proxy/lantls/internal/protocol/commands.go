@@ -43,7 +43,6 @@ func DefaultSettings() Settings {
 		MaxDatagramSize: 1200,
 		UDPEnabled:      true,
 	}
-
 }
 
 // Validate validates session settings.
@@ -194,7 +193,6 @@ func NewSYNACK(streamID uint32, status uint8) (*Frame, error) {
 	}
 
 	if status > SYNACKStatusRejected {
-
 		return nil, ErrInvalidStatus
 	}
 
@@ -269,7 +267,6 @@ func NewRST(streamID uint32) (*Frame, error) {
 // NewSettingsFrame creates a SETTINGS frame.
 func NewSettingsFrame(settings Settings) (*Frame, error) {
 	payload, err := settings.MarshalBinary()
-
 	if err != nil {
 		return nil, err
 	}

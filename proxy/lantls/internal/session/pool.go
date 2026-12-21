@@ -295,7 +295,6 @@ func (p *SessionPool) createSession(
 	p.mu.Unlock()
 
 	session, err := p.factory(ctx)
-
 	if err != nil {
 		p.mu.Lock()
 
@@ -447,7 +446,6 @@ func (p *SessionPool) effectiveLoad(
 ) int {
 	if entry == nil {
 		return 0
-
 	}
 
 	return entry.session.Load() +
@@ -624,7 +622,6 @@ func (p *SessionPool) acquire(
 				case <-timer.C:
 				default:
 				}
-
 			}
 
 			return nil, ErrPoolClosed
@@ -662,7 +659,6 @@ func (p *SessionPool) release(
 			current-1,
 		) {
 			break
-
 		}
 	}
 
@@ -700,7 +696,6 @@ func (p *SessionPool) OpenBulkStream(
 
 // OpenStreamWithClass opens a stream using a specified traffic class.
 func (p *SessionPool) OpenStreamWithClass(
-
 	ctx context.Context,
 	destination protocol.Address,
 	class TrafficClass,
@@ -961,7 +956,6 @@ func (p *SessionPool) TotalReservationCount() int64 {
 func (p *SessionPool) LastCreateError() error {
 	if p == nil {
 		return ErrPoolClosed
-
 	}
 
 	value := p.lastCreateError.Load()

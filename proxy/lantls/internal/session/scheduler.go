@@ -27,8 +27,10 @@ type fairQueue struct {
 }
 
 func newFairQueue(maxStreams int) *fairQueue {
-	return &fairQueue{space: make(chan struct{}), wake: make(chan struct{}, 1), queues: make(map[uint32][]*protocol.Frame),
-		updates: make(map[uint32]uint32), controlLimit: 4*maxStreams + defaultWriteQueueSize}
+	return &fairQueue{
+		space: make(chan struct{}), wake: make(chan struct{}, 1), queues: make(map[uint32][]*protocol.Frame),
+		updates: make(map[uint32]uint32), controlLimit: 4*maxStreams + defaultWriteQueueSize,
+	}
 }
 
 func (q *fairQueue) notifyWriterLocked() {

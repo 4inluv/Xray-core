@@ -80,7 +80,6 @@ func readFrame(
 	}
 
 	if maxPayload <= 0 {
-
 		return nil, ErrInvalidMaxPayload
 	}
 
@@ -100,7 +99,6 @@ func readFrame(
 	}
 
 	command, err := decode(commandByte[0])
-
 	if err != nil {
 		return nil, err
 	}
@@ -188,7 +186,6 @@ func writeFull(w io.Writer, data []byte) error {
 
 		if err != nil {
 			return err
-
 		}
 
 		if n == 0 {

@@ -71,7 +71,6 @@ func (a Address) String() string {
 		a.Host,
 		strconv.Itoa(int(a.Port)),
 	)
-
 }
 
 // EncodeAddress serializes an address using SOCKS5 address encoding.
@@ -296,7 +295,6 @@ func validateDomain(domain string) error {
 			"%w: trailing dot is not supported",
 			ErrInvalidDomain,
 		)
-
 	}
 
 	if strings.HasPrefix(domain, ".") {

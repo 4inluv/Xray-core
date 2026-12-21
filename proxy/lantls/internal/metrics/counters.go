@@ -207,7 +207,6 @@ func (c *Counters) AddActiveConnections(delta int64) {
 	}
 
 	adjustGauge(&c.activeConnections, delta)
-
 }
 
 // IncAuthenticationSuccesses records a successful authentication.
@@ -357,7 +356,6 @@ func (c *Counters) AddBytesSent(n uint64) {
 
 // IncUDPDatagramsReceived records an incoming UDP datagram.
 func (c *Counters) IncUDPDatagramsReceived() {
-
 	if c == nil {
 		return
 	}
@@ -395,7 +393,6 @@ func (c *Counters) IncPaddingFramesSent() {
 // AddPaddingBytesSent adds transmitted padding bytes.
 func (c *Counters) AddPaddingBytesSent(n uint64) {
 	if c == nil {
-
 		return
 	}
 
@@ -433,7 +430,6 @@ func (c *Counters) IncHeartbeatFailures() {
 //
 // A nil receiver returns a zero-valued snapshot.
 func (c *Counters) Snapshot() Snapshot {
-
 	if c == nil {
 		return Snapshot{}
 	}

@@ -11,8 +11,10 @@ const DefaultBufferSize = 256 << 10
 
 var buffers = sync.Pool{New: func() any { b := make([]byte, DefaultBufferSize); return &b }}
 
-type readerOnly struct{ io.Reader }
-type writerOnly struct{ io.Writer }
+type (
+	readerOnly struct{ io.Reader }
+	writerOnly struct{ io.Writer }
+)
 
 // Copy uses Go's TCPConn WriterTo/ReaderFrom optimizations (splice on
 // supported Linux TCP-to-TCP paths). TLS and logical streams cannot use

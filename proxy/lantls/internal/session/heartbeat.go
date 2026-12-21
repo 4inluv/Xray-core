@@ -85,7 +85,6 @@ func NewHeartbeatController(
 	}
 
 	if timeout <= 0 {
-
 		return nil, errors.New(
 			"heartbeat timeout must be positive",
 		)
@@ -121,7 +120,6 @@ func (h *HeartbeatController) randomInterval() (time.Duration, error) {
 	difference := h.maxInterval - h.minInterval
 
 	if difference == 0 {
-
 		return h.minInterval, nil
 	}
 
@@ -159,7 +157,6 @@ func (h *HeartbeatController) registerPending(
 
 	if _, exists := h.pending[id]; exists {
 		return nil, ErrHeartbeatMismatch
-
 	}
 
 	ch := make(chan struct{})
@@ -390,7 +387,6 @@ func (h *HeartbeatController) Run(
 func (h *HeartbeatController) Close() error {
 	if h == nil {
 		return nil
-
 	}
 
 	h.mu.Lock()

@@ -63,7 +63,6 @@ func NewNonceCache(capacity int, ttl time.Duration) (*NonceCache, error) {
 	}
 
 	return &NonceCache{
-
 		entries:     make(map[nonceKey]nonceEntry, capacity),
 		capacity:    capacity,
 		ttl:         ttl,
@@ -213,7 +212,6 @@ func (c *NonceCache) Cleanup(now time.Time) {
 func (c *NonceCache) Reset() {
 	if c == nil {
 		return
-
 	}
 
 	c.mu.Lock()

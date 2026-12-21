@@ -93,7 +93,6 @@ func ReadUvarint(r io.Reader) (uint64, error) {
 		// The high bit indicates that another byte follows.
 		if b&0x80 == 0 {
 			if !isCanonicalVarint(value, count) {
-
 				return 0, ErrNonCanonicalVarint
 			}
 

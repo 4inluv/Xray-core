@@ -191,7 +191,6 @@ func newUDPManager(
 	session.AttachUDPManager(manager)
 
 	return manager, nil
-
 }
 
 // OpenClient creates a new client-side UDP association.
@@ -498,7 +497,6 @@ func (m *UDPManager) createServerAssociation(
 // handleClientDatagram delivers a response to the matching
 // client-side association.
 func (m *UDPManager) handleClientDatagram(
-
 	streamID uint32,
 	target protocol.Address,
 	datagram []byte,
@@ -560,7 +558,6 @@ func (a *UDPAssociation) serverReadLoop() {
 		}
 
 		n, err := conn.Read(buffer)
-
 		if err != nil {
 			if timeoutErr, ok := err.(net.Error); ok &&
 				timeoutErr.Timeout() {
@@ -623,7 +620,6 @@ func (a *UDPAssociation) Send(
 		return errors.New(
 			"context cannot be nil",
 		)
-
 	}
 
 	if len(datagram) == 0 ||
@@ -997,7 +993,6 @@ func (m *UDPManager) SweepIdle() int {
 		association.mu.RUnlock()
 
 		if idle >= m.idleTimeout {
-
 			stale = append(stale, association)
 		}
 	}
@@ -1073,7 +1068,6 @@ func (m *UDPManager) Close() error {
 // The address uses the SOCKS5-compatible encoding implemented
 // by protocol.EncodeAddress.
 func EncodeUDPDatagram(
-
 	target protocol.Address,
 	datagram []byte,
 ) ([]byte, error) {
@@ -1111,7 +1105,6 @@ func EncodeUDPDatagram(
 // DecodeUDPDatagram decodes an address-prefixed UDP datagram.
 func DecodeUDPDatagram(
 	payload []byte,
-
 ) (protocol.Address, []byte, error) {
 	if len(payload) < 1 {
 		return protocol.Address{},
@@ -1187,7 +1180,6 @@ func sameUDPAddress(
 	a protocol.Address,
 	b protocol.Address,
 ) bool {
-
 	if a.Port != b.Port {
 		return false
 	}

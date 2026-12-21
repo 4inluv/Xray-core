@@ -87,7 +87,6 @@ func (c Command) IsValid() bool {
 	default:
 		return false
 	}
-
 }
 
 // IsControl reports whether a command belongs to session control.

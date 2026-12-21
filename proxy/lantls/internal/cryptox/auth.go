@@ -129,7 +129,6 @@ func SigningMessage(
 // A new cryptographically secure nonce is generated for every
 // authentication attempt.
 func NewAuthBlock(
-
 	deviceID byte,
 	privateKey ed25519.PrivateKey,
 	exporter []byte,
@@ -314,7 +313,6 @@ func VerifyAuthBlock(
 	window time.Duration,
 ) error {
 	if block == nil {
-
 		return ErrInvalidAuthBlock
 	}
 

@@ -10,9 +10,7 @@ import (
 	"time"
 )
 
-var (
-	ErrListenerClosed = errors.New("TLS listener is closed")
-)
+var ErrListenerClosed = errors.New("TLS listener is closed")
 
 // TLSListener wraps a TCP listener with TLS 1.3.
 type TLSListener struct {
@@ -212,7 +210,6 @@ func ServeTLS(
 	listener *TLSListener,
 	handler func(context.Context, *tls.Conn),
 ) error {
-
 	if ctx == nil {
 		return errors.New("context cannot be nil")
 	}

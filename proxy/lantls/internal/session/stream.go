@@ -206,7 +206,8 @@ func newSession(
 }
 
 func newConfiguredSession(conn net.Conn, codec *protocol.CommandCodec, maxFrameSize, maxStreams int,
-	maxLifetime time.Duration, reuseLimit int, options sessionOptions) (*Session, error) {
+	maxLifetime time.Duration, reuseLimit int, options sessionOptions,
+) (*Session, error) {
 	if conn == nil {
 		return nil, errors.New("session connection cannot be nil")
 	}
@@ -237,7 +238,6 @@ func newConfiguredSession(conn net.Conn, codec *protocol.CommandCodec, maxFrameS
 	now := time.Now()
 
 	s := &Session{
-
 		conn:         conn,
 		codec:        codec,
 		maxFrameSize: maxFrameSize,
@@ -363,7 +363,6 @@ func (s *Session) Healthy() bool {
 	}
 
 	return true
-
 }
 
 // Load returns the number of active logical streams.
@@ -401,7 +400,6 @@ func (s *Session) CanOpenStream() bool {
 
 	if s.totalStreams >= s.reuseLimit {
 		return false
-
 	}
 
 	return true
@@ -576,7 +574,6 @@ func (s *Session) readLoop() {
 			reader,
 			s.maxFrameSize,
 		)
-
 		if err != nil {
 			if !errors.Is(err, io.EOF) {
 				s.counters.IncProtocolErrors()
@@ -829,8 +826,10 @@ func (s *Session) OpenStream(
 
 // newStream creates a logical stream with bounded receive buffering.
 func newStream(session *Session, id uint32) *Stream {
-	st := &Stream{id: id, session: session, recvNotify: make(chan struct{}), ready: make(chan struct{}),
-		done: make(chan struct{}), remoteEOF: make(chan struct{}), writeGate: make(chan struct{}, 1)}
+	st := &Stream{
+		id: id, session: session, recvNotify: make(chan struct{}), ready: make(chan struct{}),
+		done: make(chan struct{}), remoteEOF: make(chan struct{}), writeGate: make(chan struct{}, 1),
+	}
 	st.writeGate <- struct{}{}
 	if session.flow.enabled {
 		st.sendLeft = session.peerSettings().StreamWindow
@@ -1002,7 +1001,6 @@ func (s *Session) handleIncomingSYN(
 
 // handleSYNACK completes a pending stream-opening operation.
 func (s *Session) handleSYNACK(
-
 	frame *protocol.Frame,
 ) error {
 	status, err := protocol.ParseSYNACK(frame)

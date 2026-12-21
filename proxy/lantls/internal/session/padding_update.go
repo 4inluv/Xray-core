@@ -53,7 +53,6 @@ func (u PaddingSchemeUpdate) Validate() error {
 			"%w: invalid scheme length",
 			ErrPaddingUpdateInvalid,
 		)
-
 	}
 
 	if _, err := ParsePaddingScheme(u.Scheme); err != nil {

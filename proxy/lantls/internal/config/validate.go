@@ -117,7 +117,6 @@ func validateTLSCommon(cfg TLSConfig) error {
 	}
 
 	if (cfg.CertFile == "") != (cfg.KeyFile == "") {
-
 		return fmt.Errorf(
 			"tls.cert_file and tls.key_file must be configured together",
 		)
@@ -155,7 +154,6 @@ func validateNetwork(cfg NetworkConfig) error {
 	}
 
 	if cfg.DialTimeoutSeconds == 0 {
-
 		return fmt.Errorf(
 			"network.dial_timeout_seconds must be positive",
 		)
@@ -242,7 +240,6 @@ func validateProtocol(cfg ProtocolConfig) error {
 		return fmt.Errorf(
 			"protocol.max_buffer_per_session must be at least max_buffer_per_stream",
 		)
-
 	}
 
 	if cfg.MaxBufferPerSession > maxAllowedBuffer {
@@ -316,7 +313,6 @@ func validateUDP(cfg UDPConfig) error {
 		return fmt.Errorf(
 			"udp.idle_timeout_seconds must be between 1 and 86400",
 		)
-
 	}
 
 	if cfg.MaxAssociations < 1 ||
@@ -370,7 +366,6 @@ func ValidateServer(cfg *ServerConfig) error {
 		"tls.key_file",
 		cfg.TLS.KeyFile,
 	); err != nil {
-
 		return err
 	}
 
@@ -445,7 +440,6 @@ func ValidateServer(cfg *ServerConfig) error {
 
 	if err := validateLogging(cfg.Logging); err != nil {
 		return err
-
 	}
 
 	return nil

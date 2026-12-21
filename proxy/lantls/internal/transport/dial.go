@@ -19,7 +19,6 @@ var (
 // The supplied TLS configuration is cloned before use to avoid
 // concurrent modification of shared configuration.
 func DialTLS(
-
 	ctx context.Context,
 	address string,
 	tlsConfig *tls.Config,

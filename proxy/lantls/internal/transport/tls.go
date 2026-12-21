@@ -112,7 +112,6 @@ func NewClientTLSConfig(cfg config.TLSConfig) (*tls.Config, error) {
 	rootCAs, err := loadRootCAs(cfg.RootCAFile)
 	if err != nil {
 		return nil, err
-
 	}
 
 	return &tls.Config{
@@ -204,7 +203,6 @@ func Exporter(conn *tls.Conn) ([]byte, error) {
 	}
 
 	if state.Version != tls.VersionTLS13 {
-
 		return nil, fmt.Errorf(
 			"unsupported TLS version: 0x%04x",
 			state.Version,

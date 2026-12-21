@@ -149,7 +149,6 @@ func ParseDevicePrivateKey(data []byte) (ed25519.PrivateKey, error) {
 	}
 
 	return append(ed25519.PrivateKey(nil), privateKey...), nil
-
 }
 
 // loadPublicKey loads an Ed25519 public key from PKIX PEM.
@@ -229,7 +228,6 @@ func NewServer(
 	masterSecret, err := cryptox.LoadMasterSecret(
 		cfg.MasterSecretFile,
 	)
-
 	if err != nil {
 		return nil, fmt.Errorf(
 			"load deployment master secret: %w",

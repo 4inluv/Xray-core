@@ -341,7 +341,6 @@ func NewClientSettingsFrame(
 		StreamID: protocol.ControlStreamID,
 		Payload:  payload,
 	}, nil
-
 }
 
 // NewServerSettingsFrame creates a server SETTINGS frame.
@@ -379,7 +378,6 @@ func ParseClientSettingsFrame(
 func ParseServerSettingsFrame(
 	frame *protocol.Frame,
 ) (ServerSettings, error) {
-
 	var zero ServerSettings
 
 	if frame == nil ||
