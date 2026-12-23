@@ -30,6 +30,7 @@ var (
 
 const (
 	defaultWriteQueueSize = 256
+	sessionDrainGrace     = 30 * time.Second
 )
 
 // IncomingStreamHandler handles an incoming logical TCP stream.
@@ -66,7 +67,8 @@ type Session struct {
 	// SetCounters; all counter methods are nil-safe.
 	counters *metrics.Counters
 
-	done chan struct{}
+	done     chan struct{}
+	draining atomic.Bool
 
 	queue   *fairQueue
 	flow    *flowState
@@ -162,7 +164,7 @@ type Stream struct {
 // maxStreams limits concurrently active streams.
 //
 
-// maxLifetime is the maximum lifetime of the session.
+// maxLifetime stops new opens. Existing streams have up to sessionDrainGrace to finish.
 //
 // reuseLimit limits the total number of streams created during
 // this session's lifetime.
@@ -206,8 +208,7 @@ func newSession(
 }
 
 func newConfiguredSession(conn net.Conn, codec *protocol.CommandCodec, maxFrameSize, maxStreams int,
-	maxLifetime time.Duration, reuseLimit int, options sessionOptions,
-) (*Session, error) {
+	maxLifetime time.Duration, reuseLimit int, options sessionOptions) (*Session, error) {
 	if conn == nil {
 		return nil, errors.New("session connection cannot be nil")
 	}
@@ -238,6 +239,7 @@ func newConfiguredSession(conn net.Conn, codec *protocol.CommandCodec, maxFrameS
 	now := time.Now()
 
 	s := &Session{
+
 		conn:         conn,
 		codec:        codec,
 		maxFrameSize: maxFrameSize,
@@ -363,6 +365,7 @@ func (s *Session) Healthy() bool {
 	}
 
 	return true
+
 }
 
 // Load returns the number of active logical streams.
@@ -400,6 +403,7 @@ func (s *Session) CanOpenStream() bool {
 
 	if s.totalStreams >= s.reuseLimit {
 		return false
+
 	}
 
 	return true
@@ -507,6 +511,14 @@ func (s *Session) writeLoop() {
 		}
 		frame, wake := s.queue.pop()
 		if frame == nil {
+			// Only the writer knows that the final FIN and any buffered
+			// data have reached the transport. Recheck after reading Load.
+			if s.draining.Load() && s.Load() == 0 && s.udpManager.Load().Count() == 0 && !s.queue.hasPending() {
+				if flush() {
+					s.fail(ErrSessionExpired)
+				}
+				return
+			}
 			select {
 			case <-s.done:
 				return
@@ -574,6 +586,7 @@ func (s *Session) readLoop() {
 			reader,
 			s.maxFrameSize,
 		)
+
 		if err != nil {
 			if !errors.Is(err, io.EOF) {
 				s.counters.IncProtocolErrors()
@@ -691,7 +704,12 @@ func (s *Session) handleFrame(
 
 	case protocol.CmdUDP:
 		if m := s.udpManager.Load(); m != nil {
-			return m.HandleFrame(frame)
+			err := m.HandleFrame(frame)
+			var local *udpLocalError
+			if errors.As(err, &local) {
+				return nil
+			}
+			return err
 		}
 
 		return nil
@@ -826,10 +844,8 @@ func (s *Session) OpenStream(
 
 // newStream creates a logical stream with bounded receive buffering.
 func newStream(session *Session, id uint32) *Stream {
-	st := &Stream{
-		id: id, session: session, recvNotify: make(chan struct{}), ready: make(chan struct{}),
-		done: make(chan struct{}), remoteEOF: make(chan struct{}), writeGate: make(chan struct{}, 1),
-	}
+	st := &Stream{id: id, session: session, recvNotify: make(chan struct{}), ready: make(chan struct{}),
+		done: make(chan struct{}), remoteEOF: make(chan struct{}), writeGate: make(chan struct{}, 1)}
 	st.writeGate <- struct{}{}
 	if session.flow.enabled {
 		st.sendLeft = session.peerSettings().StreamWindow
@@ -906,7 +922,8 @@ func (s *Session) handleIncomingSYN(
 		)
 	}
 
-	if len(s.streams) >= s.maxStreams ||
+	if time.Since(s.createdAt) >= s.maxLifetime ||
+		len(s.streams) >= s.maxStreams ||
 		s.totalStreams >= s.reuseLimit {
 		s.mu.Unlock()
 
@@ -1001,6 +1018,7 @@ func (s *Session) handleIncomingSYN(
 
 // handleSYNACK completes a pending stream-opening operation.
 func (s *Session) handleSYNACK(
+
 	frame *protocol.Frame,
 ) error {
 	status, err := protocol.ParseSYNACK(frame)
@@ -1123,21 +1141,40 @@ func (s *Session) removeStream(id uint32) {
 	}
 	delete(s.streams, id)
 	delete(s.pending, id)
+	if len(s.streams) == 0 {
+		s.wakeDrain()
+	}
 }
 
-// expiryLoop closes sessions after their maximum lifetime.
+// wakeDrain lets an idle writer recheck completion after the last removal.
+func (s *Session) wakeDrain() {
+	if s != nil && s.draining.Load() {
+		s.queue.mu.Lock()
+		s.queue.notifyWriterLocked()
+		s.queue.mu.Unlock()
+	}
+}
+
+// expiryLoop uses absolute deadlines. New opens check the same age even
+// if this goroutine has not been scheduled yet.
 func (s *Session) expiryLoop() {
-	timer := time.NewTimer(s.maxLifetime)
+	expiry := s.createdAt.Add(s.maxLifetime)
+	timer := time.NewTimer(time.Until(expiry))
 	defer timer.Stop()
-
 	select {
-	case <-timer.C:
-		s.counters.IncSessionsExpired()
-
-		s.fail(ErrSessionExpired)
-
 	case <-s.done:
 		return
+	case <-timer.C:
+	}
+	s.counters.IncSessionsExpired()
+	s.draining.Store(true)
+	s.wakeDrain()
+	timer.Reset(time.Until(expiry.Add(sessionDrainGrace)))
+	select {
+	case <-s.done:
+		return
+	case <-timer.C:
+		s.fail(ErrSessionExpired)
 	}
 }
 
@@ -1177,7 +1214,11 @@ func (s *Session) shutdown() {
 
 		for id, stream := range s.streams {
 			if stream != nil {
-				stream.abort(ErrSessionClosed)
+				// A draining peer may close immediately after its final FIN.
+				// Preserve unread data when both sides have sent FIN.
+				if !errors.Is(s.terminalErr, io.EOF) || !stream.LocalClosed() || !stream.RemoteClosed() {
+					stream.abort(ErrSessionClosed)
+				}
 
 				s.counters.AddActiveStreams(-1)
 			}
@@ -1265,7 +1306,11 @@ func (st *Stream) Read(p []byte) (int, error) {
 		case <-st.remoteEOF:
 		case <-st.done:
 		case <-st.session.done:
-			return 0, ErrSessionClosed
+			// EOF and session shutdown can wake the same read. Recheck
+			// buffered data before reporting a transport closure.
+			if !st.RemoteClosed() {
+				return 0, ErrSessionClosed
+			}
 		}
 	}
 }
@@ -1354,12 +1399,14 @@ func (st *Stream) CloseWrite() error {
 		st.mu.Unlock()
 		return nil
 	}
-	st.localClosed = true
-	st.mu.Unlock()
+	// FIN is a nonblocking control enqueue. Publish the half-close
+	// atomically with it so a simultaneous FIN cannot retire us early.
 	frame, err := protocol.NewFIN(st.id)
 	if err == nil {
 		err = st.session.sendFrame(st.session.ctx, frame)
 	}
+	st.localClosed = true
+	st.mu.Unlock()
 	if err != nil {
 		st.abort(err)
 		st.session.removeStream(st.id)

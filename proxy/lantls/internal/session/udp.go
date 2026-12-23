@@ -66,8 +66,10 @@ const (
 type UDPManager struct {
 	session *Session
 
-	role        udpManagerRole
-	idleTimeout time.Duration
+	role            udpManagerRole
+	idleTimeout     time.Duration
+	maxAssociations int
+	maxDatagramSize int
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -191,6 +193,7 @@ func newUDPManager(
 	session.AttachUDPManager(manager)
 
 	return manager, nil
+
 }
 
 // OpenClient creates a new client-side UDP association.
@@ -229,13 +232,11 @@ func (m *UDPManager) OpenClient(
 	}
 
 	m.mu.Lock()
+	defer m.mu.Unlock()
 
 	if m.closed {
-		m.mu.Unlock()
 		return nil, ErrUDPManagerClosed
 	}
-
-	m.mu.Unlock()
 
 	m.session.mu.Lock()
 
@@ -289,22 +290,16 @@ func (m *UDPManager) OpenClient(
 		lastActivity: time.Now(),
 	}
 
-	m.mu.Lock()
-
-	if m.closed {
-		m.mu.Unlock()
-
-		association.abort()
-
-		return nil, ErrUDPManagerClosed
-	}
-
 	m.associations[streamID] = association
-
-	m.mu.Unlock()
 
 	return association, nil
 }
+
+// udpLocalError marks failures confined to a single datagram or association.
+// Direct callers retain the cause. The session dispatcher can keep reading.
+type udpLocalError struct{ error }
+
+func (e *udpLocalError) Unwrap() error { return e.error }
 
 // HandleFrame dispatches an incoming UDP frame.
 //
@@ -333,26 +328,34 @@ func (m *UDPManager) HandleFrame(
 	}
 
 	if m.role == udpRoleServer {
-		err := m.handleServerDatagram(
-			frame.StreamID,
-			target,
-			datagram,
-		)
-
-		if err != nil {
+		if m.oversized(len(datagram)) {
 			m.session.counters.IncUDPDatagramsDropped()
-		} else {
-			m.session.counters.IncUDPDatagramsReceived()
+			return nil
 		}
-
-		return err
+		err = m.handleServerDatagram(frame.StreamID, target, datagram)
+	} else {
+		err = m.handleClientDatagram(frame.StreamID, target, datagram)
 	}
+	if err != nil {
+		m.session.counters.IncUDPDatagramsDropped()
+		if errors.Is(err, ErrUDPAddressMismatch) {
+			return err
+		}
+		return &udpLocalError{err}
+	}
+	m.session.counters.IncUDPDatagramsReceived()
+	return nil
+}
 
-	return m.handleClientDatagram(
-		frame.StreamID,
-		target,
-		datagram,
-	)
+// Called with m.mu held. Keep the session ceiling even when the
+// configured UDP limit is larger.
+func (m *UDPManager) atAssociationLimit() bool {
+	return len(m.associations) >= m.session.maxStreams ||
+		m.maxAssociations > 0 && len(m.associations) >= m.maxAssociations
+}
+
+func (m *UDPManager) oversized(n int) bool {
+	return m.maxDatagramSize > 0 && n > m.maxDatagramSize
 }
 
 // handleServerDatagram creates or reuses a remote UDP socket.
@@ -389,7 +392,11 @@ func (m *UDPManager) handleServerDatagram(
 		return ErrUDPAddressMismatch
 	}
 
-	return association.writeDatagram(datagram)
+	if err := association.writeDatagram(datagram); err != nil {
+		m.removeAssociation(association)
+		return err
+	}
+	return nil
 }
 
 // createServerAssociation creates a connected UDP socket.
@@ -421,7 +428,12 @@ func (m *UDPManager) createServerAssociation(
 		return existing, nil
 	}
 
-	if len(m.associations) >= m.session.maxStreams {
+	if time.Since(m.session.createdAt) >= m.session.maxLifetime {
+		m.mu.Unlock()
+		return nil, ErrSessionExpired
+	}
+
+	if m.atAssociationLimit() {
 
 		m.mu.Unlock()
 		return nil, ErrSessionCapacity
@@ -483,6 +495,19 @@ func (m *UDPManager) createServerAssociation(
 		return existing, nil
 	}
 
+	// DNS or dialing may have crossed the absolute expiry boundary.
+	if time.Since(m.session.createdAt) >= m.session.maxLifetime {
+		m.mu.Unlock()
+		_ = conn.Close()
+		return nil, ErrSessionExpired
+	}
+
+	// Another dial may have filled the last slot while m.mu was released.
+	if m.atAssociationLimit() {
+		m.mu.Unlock()
+		_ = conn.Close()
+		return nil, ErrSessionCapacity
+	}
 	m.associations[streamID] = association
 
 	m.wg.Add(1)
@@ -497,6 +522,7 @@ func (m *UDPManager) createServerAssociation(
 // handleClientDatagram delivers a response to the matching
 // client-side association.
 func (m *UDPManager) handleClientDatagram(
+
 	streamID uint32,
 	target protocol.Address,
 	datagram []byte,
@@ -544,7 +570,7 @@ func (a *UDPAssociation) serverReadLoop() {
 
 	defer a.manager.wg.Done()
 
-	defer a.manager.removeAssociation(a.streamID)
+	defer a.manager.removeAssociation(a)
 
 	buffer := make([]byte, UDPReadBufferSize)
 
@@ -558,6 +584,7 @@ func (a *UDPAssociation) serverReadLoop() {
 		}
 
 		n, err := conn.Read(buffer)
+
 		if err != nil {
 			if timeoutErr, ok := err.(net.Error); ok &&
 				timeoutErr.Timeout() {
@@ -572,7 +599,8 @@ func (a *UDPAssociation) serverReadLoop() {
 			return
 		}
 
-		if n <= 0 || n > MaxUDPDatagramSize {
+		if n <= 0 || n > MaxUDPDatagramSize || a.manager.oversized(n) {
+			a.manager.session.counters.IncUDPDatagramsDropped()
 			continue
 		}
 
@@ -620,6 +648,7 @@ func (a *UDPAssociation) Send(
 		return errors.New(
 			"context cannot be nil",
 		)
+
 	}
 
 	if len(datagram) == 0 ||
@@ -867,7 +896,7 @@ func (a *UDPAssociation) Close() error {
 			_ = conn.Close()
 		}
 
-		a.manager.removeAssociation(a.streamID)
+		a.manager.removeAssociation(a)
 
 		for {
 			select {
@@ -906,20 +935,20 @@ func (a *UDPAssociation) abort() {
 }
 
 // removeAssociation removes an association from the manager.
-func (m *UDPManager) removeAssociation(streamID uint32) {
+func (m *UDPManager) removeAssociation(association *UDPAssociation) {
 	if m == nil {
 		return
 	}
 
 	m.mu.Lock()
 
-	association := m.associations[streamID]
-
-	if association != nil {
-		delete(m.associations, streamID)
+	// A previous socket's read loop can exit after the ID was reused.
+	if m.associations[association.streamID] == association {
+		delete(m.associations, association.streamID)
 	}
 
 	m.mu.Unlock()
+	m.session.wakeDrain()
 
 	if association != nil {
 		association.abort()
@@ -993,6 +1022,7 @@ func (m *UDPManager) SweepIdle() int {
 		association.mu.RUnlock()
 
 		if idle >= m.idleTimeout {
+
 			stale = append(stale, association)
 		}
 	}
@@ -1000,7 +1030,7 @@ func (m *UDPManager) SweepIdle() int {
 	m.mu.RUnlock()
 
 	for _, association := range stale {
-		m.removeAssociation(association.streamID)
+		m.removeAssociation(association)
 	}
 
 	return len(stale)
@@ -1046,6 +1076,7 @@ func (m *UDPManager) Close() error {
 		clear(m.associations)
 
 		m.mu.Unlock()
+		m.session.wakeDrain()
 
 		m.cancel()
 
@@ -1068,6 +1099,7 @@ func (m *UDPManager) Close() error {
 // The address uses the SOCKS5-compatible encoding implemented
 // by protocol.EncodeAddress.
 func EncodeUDPDatagram(
+
 	target protocol.Address,
 	datagram []byte,
 ) ([]byte, error) {
@@ -1105,6 +1137,7 @@ func EncodeUDPDatagram(
 // DecodeUDPDatagram decodes an address-prefixed UDP datagram.
 func DecodeUDPDatagram(
 	payload []byte,
+
 ) (protocol.Address, []byte, error) {
 	if len(payload) < 1 {
 		return protocol.Address{},
@@ -1180,6 +1213,7 @@ func sameUDPAddress(
 	a protocol.Address,
 	b protocol.Address,
 ) bool {
+
 	if a.Port != b.Port {
 		return false
 	}

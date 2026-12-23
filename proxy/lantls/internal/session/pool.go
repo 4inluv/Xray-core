@@ -12,6 +12,7 @@ import (
 )
 
 const (
+	maxOpenAttempts             = 2
 	DefaultMinWarmSessions      = 2
 	DefaultMaxSessions          = 4
 	DefaultMaxStreamsPerSession = 64
@@ -294,7 +295,12 @@ func (p *SessionPool) createSession(
 
 	p.mu.Unlock()
 
-	session, err := p.factory(ctx)
+	dialCtx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(p.ctx, cancel)
+	session, err := p.factory(dialCtx)
+	stop()
+	cancel()
+
 	if err != nil {
 		p.mu.Lock()
 
@@ -446,6 +452,7 @@ func (p *SessionPool) effectiveLoad(
 ) int {
 	if entry == nil {
 		return 0
+
 	}
 
 	return entry.session.Load() +
@@ -482,6 +489,10 @@ func (p *SessionPool) selectEntryLocked(class TrafficClass) *sessionEntry {
 	var selected *sessionEntry
 	var best int64
 	for _, entry := range p.entries {
+		if time.Since(entry.session.createdAt) >= entry.session.maxLifetime {
+			p.retireLocked(entry)
+			continue
+		}
 		if !p.available(entry) {
 			continue
 		}
@@ -520,6 +531,7 @@ func (p *SessionPool) acquire(
 		)
 	}
 
+	failures := 0
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -544,7 +556,7 @@ func (p *SessionPool) acquire(
 			p.mu.Unlock()
 			return entry, nil
 		}
-		if entry != nil && canCreate {
+		if canCreate {
 			p.mu.Unlock()
 			newEntry, err := p.createSession(ctx, true)
 			if err == nil {
@@ -553,49 +565,39 @@ func (p *SessionPool) acquire(
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			// If an extra connection fails, fall back to a healthy existing
-			// one instead of rejecting a stream or spinning on repeated dials.
+			if p.ctx.Err() != nil || errors.Is(err, ErrPoolClosed) {
+				return nil, ErrPoolClosed
+			}
+
+			// A concurrent dial may have succeeded. Prefer a usable session
+			// over retrying, including when expanding a busy pool failed.
 			p.mu.Lock()
+			if p.closed {
+				p.mu.Unlock()
+				return nil, ErrPoolClosed
+			}
 			entry = p.selectEntryLocked(class)
-			if entry != nil && !p.closed {
+			if entry != nil {
 				entry.reservations.Add(1)
 				entry.lastUsed.Store(time.Now().UnixNano())
 				p.mu.Unlock()
 				return entry, nil
 			}
 			p.mu.Unlock()
-			if !errors.Is(err, ErrPoolAtCapacity) {
+
+			failures++
+			if failures >= maxOpenAttempts {
 				return nil, err
 			}
-			continue
-		}
-
-		if canCreate {
-			p.mu.Unlock()
-
-			newEntry, err := p.createSession(
-				ctx,
-				true,
-			)
-			if err == nil {
-				return newEntry, nil
-			}
-
-			if errors.Is(err, ErrPoolClosed) {
-				return nil, err
-			}
-
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-
-			// Another concurrent caller may have created
-			// a usable session. Retry before returning.
+			// createSession itself signals notify on failure. Waiting on it
+			// here would immediately dial again.
 			select {
-			case <-p.notify:
-			default:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-p.ctx.Done():
+				return nil, ErrPoolClosed
+			case <-time.After(p.cfg.WaitInterval):
 			}
-
 			continue
 		}
 
@@ -622,6 +624,7 @@ func (p *SessionPool) acquire(
 				case <-timer.C:
 				default:
 				}
+
 			}
 
 			return nil, ErrPoolClosed
@@ -659,6 +662,7 @@ func (p *SessionPool) release(
 			current-1,
 		) {
 			break
+
 		}
 	}
 
@@ -696,6 +700,7 @@ func (p *SessionPool) OpenBulkStream(
 
 // OpenStreamWithClass opens a stream using a specified traffic class.
 func (p *SessionPool) OpenStreamWithClass(
+
 	ctx context.Context,
 	destination protocol.Address,
 	class TrafficClass,
@@ -704,7 +709,7 @@ func (p *SessionPool) OpenStreamWithClass(
 		return nil, err
 	}
 
-	for {
+	for attempt := 1; ; attempt++ {
 		entry, err := p.acquire(ctx, class)
 		if err != nil {
 			return nil, err
@@ -726,14 +731,20 @@ func (p *SessionPool) OpenStreamWithClass(
 			errors.Is(openErr, ErrSessionCapacity) ||
 			errors.Is(openErr, ErrSessionReuseLimit) {
 
-			p.removeEntry(entry.id, true)
+			if errors.Is(openErr, ErrSessionExpired) {
+				p.Prune()
+			} else {
+				p.removeEntry(entry.id, true)
+			}
 
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
 
+			if attempt >= maxOpenAttempts {
+				return nil, openErr
+			}
 			continue
-
 		}
 
 		return nil, openErr
@@ -811,6 +822,21 @@ func (p *SessionPool) removeEntry(
 	p.signal()
 }
 
+// Detach expired sessions from selection without interrupting their streams.
+// Closing the pool still stops detached sessions immediately. Caller holds p.mu.
+func (p *SessionPool) retireLocked(entry *sessionEntry) {
+	delete(p.entries, entry.id)
+	p.wg.Add(1)
+	go func() {
+		defer p.wg.Done()
+		select {
+		case <-entry.session.Done():
+		case <-p.ctx.Done():
+			_ = entry.session.Close()
+		}
+	}()
+}
+
 // Prune removes expired, unhealthy and excess idle sessions.
 func (p *SessionPool) Prune() int {
 	if p == nil {
@@ -831,8 +857,14 @@ func (p *SessionPool) Prune() int {
 		0,
 	)
 
+	retired := 0
 	for id, entry := range p.entries {
-		unhealthy := !entry.session.Healthy()
+		if now.Sub(entry.session.createdAt) >= entry.session.maxLifetime {
+			p.retireLocked(entry)
+			retired++
+			continue
+		}
+		unhealthy := stopped(entry.session.Done())
 
 		idleDuration := now.Sub(
 			time.Unix(
@@ -861,11 +893,11 @@ func (p *SessionPool) Prune() int {
 		_ = entry.session.Close()
 	}
 
-	if len(remove) > 0 {
+	if len(remove)+retired > 0 {
 		p.signal()
 	}
 
-	return len(remove)
+	return len(remove) + retired
 }
 
 // maintenanceLoop periodically checks session health and idle state.
@@ -956,6 +988,7 @@ func (p *SessionPool) TotalReservationCount() int64 {
 func (p *SessionPool) LastCreateError() error {
 	if p == nil {
 		return ErrPoolClosed
+
 	}
 
 	value := p.lastCreateError.Load()

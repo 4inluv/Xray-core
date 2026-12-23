@@ -862,7 +862,9 @@ func runServerSession(
 		}
 
 		if mgr, err := NewUDPServerManager(sess, idle); err == nil {
-			sess.AttachUDPManager(mgr)
+			// The constructor attaches mgr. Install limits before launch.
+			mgr.maxAssociations = s.cfg.UDP.MaxAssociations
+			mgr.maxDatagramSize = s.cfg.UDP.MaxDatagramSize
 
 			defer mgr.Close()
 
