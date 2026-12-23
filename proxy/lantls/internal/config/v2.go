@@ -13,10 +13,14 @@ const (
 	// keeps >100 Mbps reachable at trans-Pacific RTTs; the windows
 	// are credit caps, not preallocated buffers (actual buffering
 	// stays bounded by the max_buffer settings).
-	DefaultStreamWindow          = 8 << 20
-	DefaultSessionWindow         = 64 << 20
-	DefaultDataFrameSize         = 16 << 10
-	DefaultMultiStreamFrameSize  = 8 << 10
+	DefaultStreamWindow  = 8 << 20
+	DefaultSessionWindow = 64 << 20
+	// Frame quanta: the multi-stream size stays large because every
+	// frame pays a fixed cost (header, fair-queue scheduling, TLS
+	// record, syscalls); an 8 KiB quantum cost ~30% aggregate
+	// throughput on multi-stream uploads in bench A/B tests.
+	DefaultDataFrameSize         = 32 << 10
+	DefaultMultiStreamFrameSize  = 32 << 10
 	DefaultSingleStreamFrameSize = 64 << 10
 )
 

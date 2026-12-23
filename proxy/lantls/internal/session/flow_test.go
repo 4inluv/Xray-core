@@ -206,7 +206,7 @@ func TestAdaptiveFrameLimit(t *testing.T) {
 		t.Fatalf("single stream frame=%d", got)
 	}
 	_, _ = p.open(t)
-	if got := p.sender.dataFrameLimit(); got != 8<<10 {
+	if got := p.sender.dataFrameLimit(); got != 32<<10 {
 		t.Fatalf("multi-stream frame=%d", got)
 	}
 }
