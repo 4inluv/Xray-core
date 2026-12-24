@@ -71,9 +71,6 @@ type SessionPoolConfig struct {
 	// allocated by this pool.
 	MaxStreamsPerSession int
 
-	// TCPStandby optionally prepares a second transport without waiting for it.
-	TCPStandby bool
-
 	// IdleTimeout controls how long an excess idle session
 	// may remain unused.
 	IdleTimeout time.Duration
@@ -192,11 +189,10 @@ type SessionPool struct {
 
 	nextID uint64
 
-	creating    int
-	nextGrowth  time.Time // rate-limit speculative expansion under p.mu
-	nextStandby time.Time // independent, longer cooldown for optional spares
-	retiring    int       // detached sessions still flushing or draining
-	prewarm     bool
+	creating   int
+	nextGrowth time.Time // rate-limit speculative expansion under p.mu
+	retiring   int       // detached sessions still flushing or draining
+	prewarm    bool
 
 	closed bool
 
@@ -460,9 +456,6 @@ func (p *SessionPool) Warmup(
 		current := len(p.entries) + p.creating
 
 		if current >= p.cfg.MinWarmSessions {
-			if !p.prewarm && p.cfg.TCPStandby {
-				p.growLocked(true)
-			}
 			p.prewarm = true
 			p.mu.Unlock()
 			return nil
@@ -564,12 +557,8 @@ func (p *SessionPool) candidateLocked(udp bool) (*sessionEntry, int, bool) {
 	var selected *sessionEntry
 	var best int64
 	var count int
-	// An optimistic connection has passed TLS but may still be waiting
-	// for the server's settings. Prefer a confirmed low-pressure session
-	// for immediate reuse. Keep provisional sessions usable as a fallback.
 	const (
 		ready = iota
-		provisional
 		congested
 	)
 	var bestRank int
@@ -588,8 +577,6 @@ func (p *SessionPool) candidateLocked(udp bool) (*sessionEntry, int, bool) {
 			debt, busy = s.tcpPressure()
 			if busy {
 				rank = congested
-			} else if p.cfg.TCPStandby && s.settingsConfirm != nil && !stopped(s.settingsConfirm) {
-				rank = provisional
 			}
 		}
 		score := int64(used)*streamWeight + debt
@@ -604,18 +591,10 @@ func (p *SessionPool) candidateLocked(udp bool) (*sessionEntry, int, bool) {
 // concurrent requests, maintenance and Close all observe the same budget.
 // Speculation is single-flight, rate limited and independent of the short
 // CONNECT context, which is cancelled immediately after a successful open.
-func (p *SessionPool) growLocked(standby bool) {
+func (p *SessionPool) growLocked() {
 	now := time.Now()
 	if p.closed || p.ctx.Err() != nil || p.creating != 0 || len(p.entries) >= p.cfg.MaxSessions || now.Before(p.nextGrowth) {
 		return
-	}
-	if standby {
-		// Only top up a lone connection on warmup or after a real TCP open.
-		// A failed spare must not create a redial loop or inhibit demand dials.
-		if len(p.entries) != 1 || now.Before(p.nextStandby) {
-			return
-		}
-		p.nextStandby = now.Add(p.cfg.CheckInterval)
 	}
 	p.nextGrowth = now.Add(p.cfg.WaitInterval)
 	p.creating++
@@ -698,7 +677,7 @@ func (p *SessionPool) acquireSlot(ctx context.Context, class TrafficClass, udp b
 			// Prepare one spare from the third concurrent slot, or when a pair
 			// consumes the last available slot on a small negotiated session.
 			if !udp && canCreate && used > 0 && (used >= 2 || !p.available(entry)) {
-				p.growLocked(false)
+				p.growLocked()
 			}
 			p.mu.Unlock()
 			return entry, nil
@@ -863,11 +842,6 @@ func (p *SessionPool) OpenStreamWithClass(
 		stream, openErr := entry.session.openStream(ctx, destination, entry)
 
 		if openErr == nil {
-			if p.cfg.TCPStandby {
-				p.mu.Lock()
-				p.growLocked(true)
-				p.mu.Unlock()
-			}
 			return stream, nil
 		}
 

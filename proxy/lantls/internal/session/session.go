@@ -1145,7 +1145,6 @@ func (c *Client) StartPool(
 	}
 
 	poolCfg := DefaultSessionPoolConfig()
-	poolCfg.TCPStandby = c.cfg.SessionPool.TCPStandby
 
 	if c.cfg.SessionPool.MinSessions > 0 {
 		poolCfg.MinWarmSessions = c.cfg.SessionPool.MinSessions

@@ -127,7 +127,6 @@ type SessionPoolConfig struct {
 	MaxSessions          int  `json:"max_sessions"`
 	MaxStreamsPerSession int  `json:"max_streams_per_session"`
 	Prewarm              bool `json:"prewarm"`
-	TCPStandby           bool `json:"tcp_standby,omitempty"`
 }
 
 // NetworkConfig contains network timeout and keepalive parameters.
