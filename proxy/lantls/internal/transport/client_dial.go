@@ -3,6 +3,7 @@ package transport
 import (
 	"context"
 	"crypto/tls"
+	_ "embed"
 	"errors"
 	"fmt"
 	"net"
@@ -59,11 +60,30 @@ func NewClientDialer() *ClientDialer {
 	}
 }
 
-// chromeClientHelloID is the uTLS fingerprint the client presents
-// in "chrome" mode. Its spec carries an X25519MLKEM768 key share
-// (verified against the pinned uTLS version), so the
-// post-quantum pin survives the fingerprint change.
+// chromeClientHelloID is the fallback uTLS fingerprint, used only
+// if the captured profile below fails to load. Its spec carries
+// an X25519MLKEM768 key share (verified against the pinned uTLS
+// version), so the post-quantum pin survives the fingerprint
+// change.
 var chromeClientHelloID = utls.HelloChrome_133
+
+// chromeCapturedClientHello is a complete TLS record holding one
+// ClientHello captured from a real Chromium 159 browser
+// (2026-12-24). No maintained uTLS release ships a Chrome profile
+// newer than 133, so the current profile is rebuilt from this
+// capture instead: it carries the extension set today's Chrome
+// actually sends (ML-DSA signature algorithms, trust_anchors,
+// extension 4832, GREASE ECH, ALPS) that the 133 parrot lacks.
+//
+// The capture is a fresh first-connect hello (no pre_shared_key).
+// Per-connection values in it are not replayed: uTLS regenerates
+// the random, session ID and GREASE values when the spec is
+// applied, the ECH extension is the regenerating GREASE form, and
+// ChromeClientHelloSpec scrubs the captured key-share bytes so
+// ApplyPreset generates fresh key pairs (see scrubCapturedKeyShares).
+//
+//go:embed chrome_clienthello.bin
+var chromeCapturedClientHello []byte
 
 // ChromeClientHelloSpec returns the ClientHello specification the
 // "chrome" dial path applies. It is exported for tests that pin
@@ -77,9 +97,15 @@ var chromeClientHelloID = utls.HelloChrome_133
 // concealed on first connects — exactly like Chrome, which
 // sends it only when resuming.
 func ChromeClientHelloSpec() (utls.ClientHelloSpec, error) {
-	spec, err := utls.UTLSIdToSpec(chromeClientHelloID)
+	spec, err := capturedChromeSpec()
 	if err != nil {
-		return utls.ClientHelloSpec{}, err
+		// The capture is a static embedded asset; a load failure
+		// is a build defect, not a runtime condition. Fall back
+		// to the library parrot rather than failing every dial.
+		spec, err = utls.UTLSIdToSpec(chromeClientHelloID)
+		if err != nil {
+			return utls.ClientHelloSpec{}, err
+		}
 	}
 
 	spec.Extensions = append(spec.Extensions, &utls.UtlsPreSharedKeyExtension{})
@@ -99,6 +125,48 @@ func ChromeClientHelloSpec() (utls.ClientHelloSpec, error) {
 	}
 
 	return spec, nil
+}
+
+// capturedChromeSpec rebuilds the ClientHelloSpec from the
+// captured Chromium hello. Blunt mimicry is required: the
+// capture carries extensions the library does not model
+// (4832, trust_anchors), and strict parsing rejects them;
+// as generic extensions they are replayed verbatim, which is
+// correct for both — their contents are static in Chrome.
+func capturedChromeSpec() (utls.ClientHelloSpec, error) {
+	var spec utls.ClientHelloSpec
+
+	if err := spec.FromRaw(chromeCapturedClientHello, true); err != nil {
+		return utls.ClientHelloSpec{}, fmt.Errorf("load captured ClientHello: %w", err)
+	}
+
+	scrubCapturedKeyShares(&spec)
+
+	return spec, nil
+}
+
+// scrubCapturedKeyShares clears the captured public key bytes
+// from every key share longer than one byte. ApplyPreset only
+// generates a fresh key pair for a share whose Data is at most
+// one byte; a captured share left in place would be replayed
+// verbatim on every connection — with no matching private key,
+// so the handshake would fail whenever the server selected
+// that group, and the fingerprint would be frozen besides.
+// One-byte shares are the GREASE placeholder, whose group is
+// re-randomized by ApplyPreset; they are left alone.
+func scrubCapturedKeyShares(spec *utls.ClientHelloSpec) {
+	for _, ext := range spec.Extensions {
+		shares, ok := ext.(*utls.KeyShareExtension)
+		if !ok {
+			continue
+		}
+
+		for i := range shares.KeyShares {
+			if len(shares.KeyShares[i].Data) > 1 {
+				shares.KeyShares[i].Data = nil
+			}
+		}
+	}
 }
 
 // Dial establishes a TCP connection to address and performs a
