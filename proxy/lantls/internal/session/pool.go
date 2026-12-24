@@ -13,6 +13,8 @@ import (
 
 const (
 	maxOpenAttempts             = 2
+	udpAcquireTimeout           = 5 * time.Second
+	udpControlGrace             = 10 * time.Millisecond
 	DefaultMinWarmSessions      = 2
 	DefaultMaxSessions          = 4
 	DefaultMaxStreamsPerSession = 64
@@ -58,7 +60,9 @@ type SessionPoolConfig struct {
 	// Allowed range: 1-64 (not above MaxSessions).
 	MinWarmSessions int
 
-	// MaxSessions is the maximum number of concurrent sessions.
+	// MaxSessions bounds sessions available for allocation or being
+	// created. At most MaxSessions additional transports can be in
+	// graceful retirement until their final flush or hard deadline.
 	//
 	// Allowed range: MinWarmSessions-64.
 	MaxSessions int
@@ -66,6 +70,9 @@ type SessionPoolConfig struct {
 	// MaxStreamsPerSession limits concurrent logical streams
 	// allocated by this pool.
 	MaxStreamsPerSession int
+
+	// TCPStandby optionally prepares a second transport without waiting for it.
+	TCPStandby bool
 
 	// IdleTimeout controls how long an excess idle session
 	// may remain unused.
@@ -156,6 +163,8 @@ type sessionEntry struct {
 	id uint64
 
 	session *Session
+	limit   int
+	notify  chan struct{}
 
 	// reservations counts streams selected by the pool but
 	// not yet reflected in Session.Load().
@@ -183,7 +192,11 @@ type SessionPool struct {
 
 	nextID uint64
 
-	creating int
+	creating    int
+	nextGrowth  time.Time // rate-limit speculative expansion under p.mu
+	nextStandby time.Time // independent, longer cooldown for optional spares
+	retiring    int       // detached sessions still flushing or draining
+	prewarm     bool
 
 	closed bool
 
@@ -201,7 +214,7 @@ type SessionPool struct {
 // It starts the maintenance goroutine but does not block on
 // establishing network connections.
 //
-// Call Warmup before accepting local proxy traffic.
+// Warmup is optional. Both TCP and UDP can open the first session.
 func NewSessionPool(
 	parent context.Context,
 	factory SessionFactory,
@@ -295,6 +308,12 @@ func (p *SessionPool) createSession(
 
 	p.mu.Unlock()
 
+	return p.finishCreate(ctx, reserve)
+}
+
+// finishCreate owns a slot already charged to creating under p.mu.
+// Foreground and background dials share registration and cleanup.
+func (p *SessionPool) finishCreate(ctx context.Context, reserve bool) (*sessionEntry, error) {
 	dialCtx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(p.ctx, cancel)
 	session, err := p.factory(dialCtx)
@@ -349,7 +368,7 @@ func (p *SessionPool) createSession(
 	now := time.Now()
 
 	entry := &sessionEntry{
-		session:   session,
+		session: session, limit: p.cfg.MaxStreamsPerSession, notify: p.notify,
 		createdAt: now,
 	}
 
@@ -383,10 +402,25 @@ func (p *SessionPool) createSession(
 
 	entry.id = p.nextID
 
-	if reserve {
-		entry.reservations.Store(1)
+	session.mu.Lock()
+	if session.poolEntry != nil {
+		session.mu.Unlock()
+		p.mu.Unlock()
+		p.signal()
+		return nil, errors.New("session factory returned a session already registered with a pool")
 	}
-
+	session.poolEntry = entry
+	if reserve {
+		if err := entry.reserveLocked(); err != nil {
+			session.poolEntry = nil
+			session.mu.Unlock()
+			p.mu.Unlock()
+			p.signal()
+			_ = session.Close()
+			return nil, err
+		}
+	}
+	session.mu.Unlock()
 	p.entries[entry.id] = entry
 
 	p.mu.Unlock()
@@ -401,7 +435,7 @@ func (p *SessionPool) createSession(
 // The function returns an error if any required session cannot
 // be established.
 //
-// It should be called before the local proxy starts accepting traffic.
+// Successful warmup enables periodic replenishment of the minimum.
 func (p *SessionPool) Warmup(
 	ctx context.Context,
 ) error {
@@ -426,6 +460,10 @@ func (p *SessionPool) Warmup(
 		current := len(p.entries) + p.creating
 
 		if current >= p.cfg.MinWarmSessions {
+			if !p.prewarm && p.cfg.TCPStandby {
+				p.growLocked(true)
+			}
+			p.prewarm = true
 			p.mu.Unlock()
 			return nil
 		}
@@ -446,74 +484,158 @@ func (p *SessionPool) Warmup(
 	}
 }
 
-// effectiveLoad returns active streams plus pending reservations.
-func (p *SessionPool) effectiveLoad(
-	entry *sessionEntry,
-) int {
-	if entry == nil {
-		return 0
-
+// load takes an internally consistent snapshot, including the latest
+// authoritative limits on an optimistically negotiated connection.
+func (p *SessionPool) load(e *sessionEntry, udp bool) (int, bool) {
+	if e == nil || e.session == nil {
+		return 0, false
 	}
-
-	return entry.session.Load() +
-		int(entry.reservations.Load())
+	s := e.session
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	used, err := s.admissionLocked()
+	// Avoid an unconfirmed close or possible legacy socket pressure.
+	if udp && s.avoidNewUDPLocked() {
+		return used, false
+	}
+	return used, err == nil && used < p.cfg.MaxStreamsPerSession
 }
 
-// available checks whether an entry can accept another stream.
-func (p *SessionPool) available(
-	entry *sessionEntry,
-) bool {
-	if entry == nil {
-		return false
-	}
-
-	if !entry.session.Healthy() {
-		return false
-	}
-
-	if !entry.session.CanOpenStream() {
-		return false
-	}
-
-	return p.effectiveLoad(entry) <
-		p.cfg.MaxStreamsPerSession
+// Old peers keep sockets until their idle timeout. Negotiated sessions
+// can safely reuse a released slot after ACK, regardless of ID count.
+func (s *Session) avoidNewUDPLocked() bool {
+	return s.udpUnconfirmed != 0 || (!s.udpCloseEnabled(udpRoleClient) && s.udpIssued >= s.maxStreams)
 }
 
-// selectEntryLocked chooses the least-loaded available session.
-//
-// Caller must hold p.mu.
-func (p *SessionPool) selectEntryLocked(class TrafficClass) *sessionEntry {
-	// The class argument remains for API compatibility. Both classes now
-	// distribute new streams by count + send debt; existing streams never move.
-	_ = class
+// Inspect availability and transitions together under each Session.mu.
+// A CLOSE or ACK can race the initial selection. Never combine a stale
+// "full" result and a later "no pending ACKs" result from that session.
+func (p *SessionPool) udpTransitionLocked() (ready, pending, active bool) {
+	for _, e := range p.entries {
+		s := e.session
+		s.mu.Lock()
+		used, err := s.admissionLocked()
+		ready = ready || err == nil && used < p.cfg.MaxStreamsPerSession && !s.avoidNewUDPLocked()
+		pending = pending || len(s.udpWaiting) != 0
+		active = active || err == ErrSessionCapacity && s.clientUDP > 0 && s.udpCloseEnabled(udpRoleClient) &&
+			s.udpUnconfirmed == 0 && s.totalStreams < s.reuseLimit
+		s.mu.Unlock()
+	}
+	return
+}
+
+func (p *SessionPool) available(e *sessionEntry) bool {
+	_, ok := p.load(e, false)
+	return ok
+}
+
+// Caller holds p.mu. Both classes balance count and outstanding send debt.
+func (p *SessionPool) selectEntryLocked(_ TrafficClass) *sessionEntry {
+	return p.selectSlotLocked(false)
+}
+
+func (p *SessionPool) selectSlotLocked(udp bool) *sessionEntry {
+	entry, _, _ := p.candidateLocked(udp)
+	return entry
+}
+
+const streamWeight = 256 << 10
+
+// Treat one stream's scheduling weight or half a small send window as
+// pressure. The byte queue also includes UDP, which consumes no v2 credit.
+// No flow or queue lock is held while acquiring Session.mu.
+func (s *Session) tcpPressure() (debt int64, busy bool) {
+	queued := s.queue.bytes()
+	f := s.flow
+	if !f.enabled {
+		return queued, queued >= streamWeight
+	}
+	f.mu.Lock()
+	debt = int64(f.sendWindow - f.sendLeft)
+	busy = f.sendLeft <= f.sendWindow/2
+	f.mu.Unlock()
+	debt = max(debt, queued)
+	return debt, busy || debt >= streamWeight
+}
+
+// Prefer a low-backlog TCP candidate even if a congested session has
+// fewer streams. Keep UDP's existing selection and admission policy.
+func (p *SessionPool) candidateLocked(udp bool) (*sessionEntry, int, bool) {
 	var selected *sessionEntry
 	var best int64
+	var count int
+	// An optimistic connection has passed TLS but may still be waiting
+	// for the server's settings. Prefer a confirmed low-pressure session
+	// for immediate reuse. Keep provisional sessions usable as a fallback.
+	const (
+		ready = iota
+		provisional
+		congested
+	)
+	var bestRank int
 	for _, entry := range p.entries {
-		if time.Since(entry.session.createdAt) >= entry.session.maxLifetime {
-			p.retireLocked(entry)
+		used, ok := p.load(entry, udp)
+		if !ok {
 			continue
 		}
-		if !p.available(entry) {
-			continue
+		var debt int64
+		rank := ready
+		if udp {
+			debt = entry.session.UnacknowledgedBytes()
+		} else {
+			var busy bool
+			s := entry.session
+			debt, busy = s.tcpPressure()
+			if busy {
+				rank = congested
+			} else if p.cfg.TCPStandby && s.settingsConfirm != nil && !stopped(s.settingsConfirm) {
+				rank = provisional
+			}
 		}
-		score := p.loadScore(entry)
-		if selected == nil || score < best || (score == best && entry.id < selected.id) {
-			selected, best = entry, score
+		score := int64(used)*streamWeight + debt
+		if selected == nil || rank < bestRank || rank == bestRank && (score < best || score == best && entry.id < selected.id) {
+			selected, best, count, bestRank = entry, score, used, rank
 		}
 	}
-	return selected
+	return selected, count, bestRank == congested
 }
 
-func (p *SessionPool) loadScore(entry *sessionEntry) int64 {
-	const streamWeight = 256 << 10
-	return int64(p.effectiveLoad(entry))*streamWeight + entry.session.UnacknowledgedBytes()
+// Caller holds p.mu. Charge the slot before starting the goroutine, so
+// concurrent requests, maintenance and Close all observe the same budget.
+// Speculation is single-flight, rate limited and independent of the short
+// CONNECT context, which is cancelled immediately after a successful open.
+func (p *SessionPool) growLocked(standby bool) {
+	now := time.Now()
+	if p.closed || p.ctx.Err() != nil || p.creating != 0 || len(p.entries) >= p.cfg.MaxSessions || now.Before(p.nextGrowth) {
+		return
+	}
+	if standby {
+		// Only top up a lone connection on warmup or after a real TCP open.
+		// A failed spare must not create a redial loop or inhibit demand dials.
+		if len(p.entries) != 1 || now.Before(p.nextStandby) {
+			return
+		}
+		p.nextStandby = now.Add(p.cfg.CheckInterval)
+	}
+	p.nextGrowth = now.Add(p.cfg.WaitInterval)
+	p.creating++
+	p.wg.Add(1)
+	go func() {
+		defer p.wg.Done()
+		ctx, cancel := context.WithTimeout(p.ctx, 10*time.Second)
+		defer cancel()
+		_, _ = p.finishCreate(ctx, false)
+	}()
 }
 
 // acquire reserves one session for an outgoing logical stream.
-func (p *SessionPool) acquire(
-	ctx context.Context,
-	class TrafficClass,
-) (*sessionEntry, error) {
+func (p *SessionPool) acquire(ctx context.Context, class TrafficClass) (*sessionEntry, error) {
+	return p.acquireSlot(ctx, class, false, 0)
+}
+
+// UDP prefers an existing session, grows the pool on demand and sheds a
+// packet when all available slots are occupied. TCP retains its wait policy.
+func (p *SessionPool) acquireSlot(ctx context.Context, class TrafficClass, udp bool, localGrace time.Duration) (*sessionEntry, error) {
 	if p == nil {
 		return nil, ErrPoolClosed
 	}
@@ -531,6 +653,7 @@ func (p *SessionPool) acquire(
 		)
 	}
 
+	var graceDeadline time.Time
 	failures := 0
 	for {
 		if err := ctx.Err(); err != nil {
@@ -548,13 +671,58 @@ func (p *SessionPool) acquire(
 			return nil, ErrPoolClosed
 		}
 
-		entry := p.selectEntryLocked(class)
+		entry, used, congested := p.candidateLocked(udp)
+		if entry == nil {
+			// A closed or idle exhausted session should not hold the last
+			// pool slot until the maintenance tick.
+			p.pruneLocked(time.Now(), udp)
+		}
 		canCreate := len(p.entries)+p.creating < p.cfg.MaxSessions
-		if entry != nil && (!canCreate || p.loadScore(entry) == 0) {
-			entry.reservations.Add(1)
-			entry.lastUsed.Store(time.Now().UnixNano())
+		if udp && entry == nil && !canCreate && p.creating == 0 {
+			// The peer may already have swept old IDs. If a busy session
+			// is our only option, do not disrupt its live TCP/UDP traffic.
+			candidate := p.selectEntryLocked(class)
+			if used, ok := p.load(candidate, false); ok && used > 0 &&
+				!candidate.session.udpCloseEnabled(udpRoleClient) {
+				entry = candidate
+			}
+		}
+		// A healthy low-backlog session can carry the request immediately.
+		// Keep the existing isolation dial when every candidate is congested.
+		if entry != nil && (udp || !canCreate || !congested) {
+			if err := entry.reserve(); err != nil {
+				p.mu.Unlock()
+				continue
+			}
+			// No speculative dial for a lone stream or a lightly loaded pair.
+			// Prepare one spare from the third concurrent slot, or when a pair
+			// consumes the last available slot on a small negotiated session.
+			if !udp && canCreate && used > 0 && (used >= 2 || !p.available(entry)) {
+				p.growLocked(false)
+			}
 			p.mu.Unlock()
 			return entry, nil
+		}
+		wait := p.cfg.WaitInterval
+		if udp && !canCreate && p.creating == 0 && p.retiring < p.cfg.MaxSessions {
+			ready, pending, active := p.udpTransitionLocked()
+			if ready {
+				p.mu.Unlock()
+				continue
+			}
+			if !pending {
+				// A SOCKS control EOF and another relay's first datagram
+				// arrive on different sockets. Give the EOF handler a
+				// bounded scheduling window, woken by capacity changes.
+				if graceDeadline.IsZero() {
+					graceDeadline = time.Now().Add(localGrace)
+				}
+				wait = min(wait, time.Until(graceDeadline))
+				if !active || wait <= 0 {
+					p.mu.Unlock()
+					return nil, ErrPoolAtCapacity
+				}
+			}
 		}
 		if canCreate {
 			p.mu.Unlock()
@@ -576,10 +744,8 @@ func (p *SessionPool) acquire(
 				p.mu.Unlock()
 				return nil, ErrPoolClosed
 			}
-			entry = p.selectEntryLocked(class)
-			if entry != nil {
-				entry.reservations.Add(1)
-				entry.lastUsed.Store(time.Now().UnixNano())
+			entry = p.selectSlotLocked(udp)
+			if entry != nil && entry.reserve() == nil {
 				p.mu.Unlock()
 				return entry, nil
 			}
@@ -603,9 +769,7 @@ func (p *SessionPool) acquire(
 
 		p.mu.Unlock()
 
-		timer := time.NewTimer(
-			p.cfg.WaitInterval,
-		)
+		timer := time.NewTimer(wait)
 
 		select {
 		case <-ctx.Done():
@@ -642,39 +806,20 @@ func (p *SessionPool) acquire(
 	}
 }
 
-// release removes a reservation after stream creation.
-func (p *SessionPool) release(
-	entry *sessionEntry,
-) {
+// release cancels a reservation that did not reach a session open.
+func (p *SessionPool) release(entry *sessionEntry) {
 	if p == nil || entry == nil {
 		return
 	}
-
-	for {
-		current := entry.reservations.Load()
-
-		if current <= 0 {
-			break
-		}
-
-		if entry.reservations.CompareAndSwap(
-			current,
-			current-1,
-		) {
-			break
-
-		}
-	}
-
-	entry.lastUsed.Store(time.Now().UnixNano())
-
-	p.signal()
+	entry.session.mu.Lock()
+	entry.releaseLocked()
+	entry.session.mu.Unlock()
 }
 
 // OpenStream opens a TCP stream using the selected session.
 //
 // The least-loaded session is selected for interactive traffic.
-// Bulk traffic is preferentially consolidated into a busier session.
+// Both traffic classes use the same capacity accounting.
 func (p *SessionPool) OpenStream(
 	ctx context.Context,
 	destination protocol.Address,
@@ -715,14 +860,14 @@ func (p *SessionPool) OpenStreamWithClass(
 			return nil, err
 		}
 
-		stream, openErr := entry.session.OpenStream(
-			ctx,
-			destination,
-		)
-
-		p.release(entry)
+		stream, openErr := entry.session.openStream(ctx, destination, entry)
 
 		if openErr == nil {
+			if p.cfg.TCPStandby {
+				p.mu.Lock()
+				p.growLocked(true)
+				p.mu.Unlock()
+			}
 			return stream, nil
 		}
 
@@ -731,11 +876,7 @@ func (p *SessionPool) OpenStreamWithClass(
 			errors.Is(openErr, ErrSessionCapacity) ||
 			errors.Is(openErr, ErrSessionReuseLimit) {
 
-			if errors.Is(openErr, ErrSessionExpired) {
-				p.Prune()
-			} else {
-				p.removeEntry(entry.id, true)
-			}
+			p.recoverOpenFailure(entry, openErr)
 
 			if err := ctx.Err(); err != nil {
 				return nil, err
@@ -751,44 +892,92 @@ func (p *SessionPool) OpenStreamWithClass(
 	}
 }
 
-// SelectSession returns the least-loaded healthy session.
-//
-// Unlike acquire, this method does not reserve a TCP stream slot.
-// It is intended for session-level operations such as creating
-// independent UDP managers.
+// recoverOpenFailure must not close an otherwise healthy multiplexed
+// connection because a concurrent open used the last available slot.
+func (p *SessionPool) recoverOpenFailure(entry *sessionEntry, err error) {
+	switch {
+	case errors.Is(err, ErrSessionClosed):
+		p.removeEntry(entry.id, true)
+	case errors.Is(err, ErrSessionExpired), errors.Is(err, ErrSessionReuseLimit):
+		// Prune retires expired connections or removes only fully idle
+		// exhausted connections. Existing streams keep their connection.
+		p.Prune()
+	case errors.Is(err, ErrSessionCapacity):
+		// Capacity is transient. Release already dropped the reservation,
+		// so the next acquire can choose a different session or wait.
+		p.signal()
+	}
+}
+
+// SelectSession is a non-reserving snapshot. Use OpenUDP to create an
+// association with capacity accounting and bounded reconnect.
 func (p *SessionPool) SelectSession() (*Session, error) {
 	if p == nil {
 		return nil, ErrPoolClosed
 	}
-
 	p.mu.Lock()
 	defer p.mu.Unlock()
-
 	if p.closed {
 		return nil, ErrPoolClosed
 	}
-
-	var selected *sessionEntry
-
-	for _, entry := range p.entries {
-		if !entry.session.Healthy() {
-			continue
-		}
-
-		if selected == nil ||
-			p.loadScore(entry) <
-				p.loadScore(selected) {
-			selected = entry
-		}
-	}
-
+	selected := p.selectEntryLocked(TrafficInteractive)
 	if selected == nil {
 		return nil, ErrPoolNoSession
 	}
-
 	selected.lastUsed.Store(time.Now().UnixNano())
-
 	return selected.session, nil
+}
+
+// OpenUDP reserves a shared TCP/UDP slot. No datagram has been sent during
+// these retries. The deadline bounds the entire acquisition and dial budget.
+func (p *SessionPool) OpenUDP(ctx context.Context, target protocol.Address, idle time.Duration) (*UDPAssociation, error) {
+	return p.openUDP(ctx, target, idle, 0)
+}
+
+// OpenFirstUDP is for an empty SOCKS relay. Existing mappings never wait
+// behind this local scheduling grace. No packet has been enqueued yet.
+func (p *SessionPool) OpenFirstUDP(ctx context.Context, target protocol.Address, idle time.Duration) (*UDPAssociation, error) {
+	return p.openUDP(ctx, target, idle, udpControlGrace)
+}
+
+func (p *SessionPool) openUDP(ctx context.Context, target protocol.Address, idle, localGrace time.Duration) (*UDPAssociation, error) {
+	if ctx == nil {
+		return nil, errors.New("UDP context cannot be nil")
+	}
+	if err := target.Validate(); err != nil {
+		return nil, err
+	}
+	if idle <= 0 {
+		return nil, errors.New("UDP idle timeout must be positive")
+	}
+	ctx, cancel := context.WithTimeout(ctx, udpAcquireTimeout)
+	defer cancel()
+	for attempt := 1; ; attempt++ {
+		e, err := p.acquireSlot(ctx, TrafficInteractive, true, localGrace)
+		localGrace = 0
+		if err != nil {
+			return nil, err
+		}
+		m, err := NewUDPClientManager(e.session, idle)
+		if err != nil {
+			p.release(e)
+		} else {
+			var assoc *UDPAssociation
+			assoc, err = m.openClient(ctx, target, e)
+			if err == nil {
+				return assoc, nil
+			}
+		}
+		if !errors.Is(err, ErrSessionClosed) && !errors.Is(err, ErrSessionExpired) &&
+			!errors.Is(err, ErrSessionCapacity) && !errors.Is(err, ErrSessionReuseLimit) &&
+			!errors.Is(err, ErrUDPManagerClosed) && !errors.Is(err, ErrUDPCloseUnconfirmed) {
+			return nil, err
+		}
+		p.recoverOpenFailure(e, err)
+		if attempt >= maxOpenAttempts {
+			return nil, err
+		}
+	}
 }
 
 // removeEntry removes one session from the pool.
@@ -822,82 +1011,87 @@ func (p *SessionPool) removeEntry(
 	p.signal()
 }
 
-// Detach expired sessions from selection without interrupting their streams.
-// Closing the pool still stops detached sessions immediately. Caller holds p.mu.
+// Detach only after admission was fenced under Session.mu. The writer is
+// the sole owner of its buffered bytes. Even an empty queue can have a PSH
+// and FIN in a blocked Flush. Never call Close on that snapshot alone.
+// Caller holds p.mu. Limit concurrent detached sessions to MaxSessions.
 func (p *SessionPool) retireLocked(entry *sessionEntry) {
 	delete(p.entries, entry.id)
+	p.retiring++
 	p.wg.Add(1)
+	entry.session.wakeDrain()
 	go func() {
 		defer p.wg.Done()
+		timer := time.NewTimer(sessionDrainGrace)
+		defer timer.Stop()
 		select {
 		case <-entry.session.Done():
 		case <-p.ctx.Done():
-			_ = entry.session.Close()
+		case <-timer.C:
+			entry.session.fail(ErrSessionExpired)
 		}
+		// Done is closed before the transport and its two loops exit.
+		// Do not release a retirement slot while cleanup is still running.
+		_ = entry.session.Close()
+		p.mu.Lock()
+		p.retiring--
+		p.mu.Unlock()
+		p.signal()
 	}()
 }
 
-// Prune removes expired, unhealthy and excess idle sessions.
+func (p *SessionPool) pruneLocked(now time.Time, needUDP bool) int {
+	removed := 0
+	for id, entry := range p.entries {
+		s := entry.session
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			delete(p.entries, id)
+			removed++
+			continue
+		}
+		if p.retiring >= p.cfg.MaxSessions {
+			s.mu.Unlock()
+			continue
+		}
+		expired := now.Sub(s.createdAt) >= s.maxLifetime
+		idle := len(s.streams) == 0 && s.clientUDP == 0 && len(s.udpWaiting) == 0 && entry.reservations.Load() == 0
+		excess := len(p.entries) > p.cfg.MinWarmSessions &&
+			now.Sub(time.Unix(0, entry.lastUsed.Load())) >= p.cfg.IdleTimeout
+		// Rotate at most one idle, potentially saturated UDP transport
+		// on demand, only when there is no room to grow the pool.
+		rotate := needUDP && p.creating == 0 && len(p.entries) == p.cfg.MaxSessions &&
+			s.avoidNewUDPLocked()
+		retire := expired || idle && (excess || s.udpUnconfirmed != 0 || s.totalStreams >= s.reuseLimit || rotate)
+		if retire {
+			s.beginDrainLocked(expired)
+		}
+		s.mu.Unlock()
+		if retire {
+			p.retireLocked(entry)
+			removed++
+		}
+	}
+	return removed
+}
+
+// Prune returns the number removed from selection. Graceful retirement
+// completes asynchronously after the writer has flushed the final frame.
 func (p *SessionPool) Prune() int {
 	if p == nil {
 		return 0
 	}
-
-	now := time.Now()
-
 	p.mu.Lock()
-
+	defer p.mu.Unlock()
 	if p.closed {
-		p.mu.Unlock()
 		return 0
 	}
-
-	remove := make(
-		[]*sessionEntry,
-		0,
-	)
-
-	retired := 0
-	for id, entry := range p.entries {
-		if now.Sub(entry.session.createdAt) >= entry.session.maxLifetime {
-			p.retireLocked(entry)
-			retired++
-			continue
-		}
-		unhealthy := stopped(entry.session.Done())
-
-		idleDuration := now.Sub(
-			time.Unix(
-				0,
-				entry.lastUsed.Load(),
-			),
-		)
-
-		idle := entry.session.Load() == 0 &&
-			entry.reservations.Load() == 0 &&
-			idleDuration >= p.cfg.IdleTimeout
-
-		excessIdle := idle && len(p.entries) > p.cfg.MinWarmSessions
-		exhausted := entry.session.Load() == 0 && entry.reservations.Load() == 0 &&
-			entry.session.TotalStreams() >= entry.session.reuseLimit
-
-		if unhealthy || excessIdle || exhausted {
-			delete(p.entries, id)
-			remove = append(remove, entry)
-		}
-	}
-
-	p.mu.Unlock()
-
-	for _, entry := range remove {
-		_ = entry.session.Close()
-	}
-
-	if len(remove)+retired > 0 {
+	n := p.pruneLocked(time.Now(), false)
+	if n > 0 {
 		p.signal()
 	}
-
-	return len(remove) + retired
+	return n
 }
 
 // maintenanceLoop periodically checks session health and idle state.
@@ -916,6 +1110,14 @@ func (p *SessionPool) maintenanceLoop() {
 
 		case <-ticker.C:
 			p.Prune()
+			// Only pools explicitly warmed by the caller reconnect in the
+			// background. At most one new dial per tick, outside p.mu.
+			p.mu.Lock()
+			refill := p.prewarm && !p.closed && len(p.entries)+p.creating < p.cfg.MinWarmSessions
+			p.mu.Unlock()
+			if refill {
+				_, _ = p.createSession(p.ctx, false)
+			}
 		}
 	}
 }
@@ -945,7 +1147,7 @@ func (p *SessionPool) CreatingCount() int {
 	return p.creating
 }
 
-// ActiveStreamCount returns the total number of active streams.
+// ActiveStreamCount returns the number of active TCP streams in the pool.
 func (p *SessionPool) ActiveStreamCount() int {
 	if p == nil {
 		return 0

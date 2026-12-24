@@ -98,7 +98,7 @@ func (f *Frame) Validate(maxPayload int) error {
 		// An empty PSH is a harmless no-op data frame; the codec
 		// stays neutral and the session layer never generates one.
 
-	case CmdFIN:
+	case CmdFIN, CmdUDPClose, CmdUDPCloseAck:
 		if len(f.Payload) != 0 {
 			return fmt.Errorf(
 				"%w: %s must not contain a payload",
@@ -185,5 +185,5 @@ func (f *Frame) IsTerminalFrame() bool {
 	}
 
 	return f.Command == CmdFIN ||
-		f.Command == CmdRST
+		f.Command == CmdRST || f.Command == CmdUDPClose
 }

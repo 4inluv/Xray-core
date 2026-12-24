@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/proxy/lantls/internal/metrics"
 	"github.com/xtls/xray-core/proxy/lantls/internal/protocol"
 )
 
@@ -18,6 +19,11 @@ type sessionPair struct {
 }
 
 func makePair(t *testing.T, streamWindow, sessionWindow int) sessionPair {
+	t.Helper()
+	return makePairWithCounters(t, streamWindow, sessionWindow, nil)
+}
+
+func makePairWithCounters(t *testing.T, streamWindow, sessionWindow int, counters *metrics.Counters) sessionPair {
 	t.Helper()
 	left, right := net.Pipe()
 	v := &V2Settings{StreamWindow: streamWindow, SessionWindow: sessionWindow, MaxFrameSize: 1 << 20, PaddingMode: "prefix"}
@@ -39,6 +45,7 @@ func makePair(t *testing.T, streamWindow, sessionWindow int) sessionPair {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	b.SetCounters(counters)
 	a.launch()
 	b.launch()
 	t.Cleanup(func() { _ = a.Close(); _ = b.Close() })

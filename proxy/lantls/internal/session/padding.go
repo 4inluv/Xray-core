@@ -95,6 +95,7 @@ func ParsePaddingScheme(raw string) (PaddingScheme, error) {
 
 		if part == "" {
 			return result, ErrInvalidPaddingScheme
+
 		}
 
 		key, value, found := strings.Cut(part, "=")
@@ -132,6 +133,7 @@ func ParsePaddingScheme(raw string) (PaddingScheme, error) {
 					ErrInvalidPaddingScheme,
 					MaxPaddingStop,
 				)
+
 			}
 
 			result.Stop = uint32(stop)
@@ -207,6 +209,7 @@ func parsePaddingRange(value string) (PaddingRange, error) {
 
 	minText, maxText, found := strings.Cut(value, "-")
 	if !found {
+
 		return PaddingRange{}, ErrPaddingInvalidRange
 	}
 
@@ -281,6 +284,7 @@ func (s PaddingScheme) TargetFor(
 ) (PaddingRange, bool) {
 	if packetIndex >= s.Stop {
 		return PaddingRange{}, false
+
 	}
 
 	sizeRange, exists := s.Packets[packetIndex]
@@ -507,6 +511,7 @@ func BuildWasteFrames(
 
 		if frameSize == 0 {
 			break
+
 		}
 
 		payload := make([]byte, payloadSize)
@@ -582,6 +587,7 @@ func largestWastePayload(
 	}
 
 	return bestPayload, bestSize, nil
+
 }
 
 // PadApplicationPacket creates Waste frames for one packet.

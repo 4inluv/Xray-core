@@ -13,6 +13,7 @@ type Counters struct {
 	// Connection metrics.
 	acceptedConnections atomic.Uint64
 	rejectedConnections atomic.Uint64
+	egressDenied        atomic.Uint64
 	fallbackConnections atomic.Uint64
 	activeConnections   atomic.Int64
 
@@ -66,6 +67,7 @@ type Counters struct {
 type Snapshot struct {
 	// Connection metrics.
 	AcceptedConnections uint64 `json:"accepted_connections"`
+	EgressDenied        uint64 `json:"egress_denied"`
 	RejectedConnections uint64 `json:"rejected_connections"`
 	FallbackConnections uint64 `json:"fallback_connections"`
 	ActiveConnections   int64  `json:"active_connections"`
@@ -182,6 +184,13 @@ func (c *Counters) IncAcceptedConnections() {
 	increment(&c.acceptedConnections)
 }
 
+// IncEgressDenied records one rejected TCP or UDP destination.
+func (c *Counters) IncEgressDenied() {
+	if c != nil {
+		increment(&c.egressDenied)
+	}
+}
+
 // IncRejectedConnections records a rejected connection.
 func (c *Counters) IncRejectedConnections() {
 	if c == nil {
@@ -207,6 +216,7 @@ func (c *Counters) AddActiveConnections(delta int64) {
 	}
 
 	adjustGauge(&c.activeConnections, delta)
+
 }
 
 // IncAuthenticationSuccesses records a successful authentication.
@@ -356,6 +366,7 @@ func (c *Counters) AddBytesSent(n uint64) {
 
 // IncUDPDatagramsReceived records an incoming UDP datagram.
 func (c *Counters) IncUDPDatagramsReceived() {
+
 	if c == nil {
 		return
 	}
@@ -393,6 +404,7 @@ func (c *Counters) IncPaddingFramesSent() {
 // AddPaddingBytesSent adds transmitted padding bytes.
 func (c *Counters) AddPaddingBytesSent(n uint64) {
 	if c == nil {
+
 		return
 	}
 
@@ -430,6 +442,7 @@ func (c *Counters) IncHeartbeatFailures() {
 //
 // A nil receiver returns a zero-valued snapshot.
 func (c *Counters) Snapshot() Snapshot {
+
 	if c == nil {
 		return Snapshot{}
 	}
@@ -437,6 +450,7 @@ func (c *Counters) Snapshot() Snapshot {
 	return Snapshot{
 		AcceptedConnections: c.acceptedConnections.Load(),
 		RejectedConnections: c.rejectedConnections.Load(),
+		EgressDenied:        c.egressDenied.Load(),
 		FallbackConnections: c.fallbackConnections.Load(),
 		ActiveConnections:   c.activeConnections.Load(),
 

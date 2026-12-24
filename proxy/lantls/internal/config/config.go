@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"path/filepath"
 )
@@ -19,6 +20,9 @@ const DefaultFallbackAddress = "127.0.0.1:8443"
 
 // ServerConfig contains all server-side configuration.
 type ServerConfig struct {
+	// EgressAllow lists explicit exceptions to the server's default deny rules.
+	EgressAllow []netip.Prefix `json:"egress_allow,omitempty"`
+
 	DeploymentID     string         `json:"deployment_id,omitempty"`
 	RelayBufferSize  int            `json:"relay_buffer_size,omitempty"`
 	Padding          PaddingConfig  `json:"padding,omitempty"`
@@ -110,6 +114,11 @@ type SessionConfig struct {
 	ReuseLimit          int `json:"reuse_limit"`
 	HeartbeatMinSeconds int `json:"heartbeat_min_seconds"`
 	HeartbeatMaxSeconds int `json:"heartbeat_max_seconds"`
+
+	// HeartbeatMissLimit is the number of consecutive heartbeat
+	// response timeouts tolerated before a session is torn
+	// down. Zero (or absent) selects the default of 3.
+	HeartbeatMissLimit int `json:"heartbeat_miss_limit,omitempty"`
 }
 
 // SessionPoolConfig contains client-side session pool parameters.
@@ -118,6 +127,7 @@ type SessionPoolConfig struct {
 	MaxSessions          int  `json:"max_sessions"`
 	MaxStreamsPerSession int  `json:"max_streams_per_session"`
 	Prewarm              bool `json:"prewarm"`
+	TCPStandby           bool `json:"tcp_standby,omitempty"`
 }
 
 // NetworkConfig contains network timeout and keepalive parameters.
@@ -148,8 +158,9 @@ type FallbackConfig struct {
 
 // LocalConfig contains local proxy listener parameters.
 type LocalConfig struct {
-	Listen   string `json:"listen"`
-	Protocol string `json:"protocol"`
+	AllowNonLoopbackListen bool   `json:"allow_non_loopback_listen,omitempty"`
+	Listen                 string `json:"listen"`
+	Protocol               string `json:"protocol"`
 }
 
 // LoggingConfig contains logging parameters.
@@ -255,6 +266,7 @@ func resolveServerPaths(cfg *ServerConfig, baseDir string) error {
 		baseDir,
 		cfg.MasterSecretFile,
 	); err != nil {
+
 		return err
 	}
 

@@ -64,6 +64,12 @@ const (
 
 	// Returns consumed byte credit to a stream or the session.
 	CmdWindowUpdate Command = 0x0C
+
+	// Negotiated in the authenticated session SETTINGS exchange. The
+	// deployment permutation is fixed over all 256 bytes, so adding
+	// logical commands never changes an existing wire byte.
+	CmdUDPClose    Command = 0x0D
+	CmdUDPCloseAck Command = 0x0E
 )
 
 // IsValid reports whether a command number is defined.
@@ -82,11 +88,14 @@ func (c Command) IsValid() bool {
 		CmdHeartRequest,
 		CmdHeartResponse,
 		CmdUDP,
+		CmdUDPClose,
+		CmdUDPCloseAck,
 		CmdWindowUpdate:
 		return true
 	default:
 		return false
 	}
+
 }
 
 // IsControl reports whether a command belongs to session control.
@@ -114,6 +123,8 @@ func (c Command) IsStreamCommand() bool {
 		CmdFIN,
 		CmdRST,
 		CmdUDP,
+		CmdUDPClose,
+		CmdUDPCloseAck,
 		CmdWindowUpdate:
 		return true
 	default:
@@ -133,7 +144,9 @@ func (c Command) RequiresStreamID() bool {
 		CmdPSH,
 		CmdFIN,
 		CmdRST,
-		CmdUDP:
+		CmdUDP,
+		CmdUDPClose,
+		CmdUDPCloseAck:
 		return true
 	default:
 		return false
@@ -168,6 +181,10 @@ func (c Command) String() string {
 		return "HEART_RESPONSE"
 	case CmdUDP:
 		return "UDP"
+	case CmdUDPClose:
+		return "UDP_CLOSE"
+	case CmdUDPCloseAck:
+		return "UDP_CLOSE_ACK"
 	case CmdWindowUpdate:
 		return "WINDOW_UPDATE"
 	default:

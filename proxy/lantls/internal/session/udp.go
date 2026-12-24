@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/xtls/xray-core/proxy/lantls/internal/egress"
 	"github.com/xtls/xray-core/proxy/lantls/internal/protocol"
 )
 
@@ -77,6 +78,11 @@ type UDPManager struct {
 	mu sync.RWMutex
 
 	associations map[uint32]*UDPAssociation
+	// dispatch is bounded per session and initialized lazily on first use.
+	dispatch    map[uint32]*udpDispatch
+	drained     chan struct{} // sealed on peer EOF, closed when dispatch is empty
+	retiring    map[uint32]*udpRetirement
+	closeErrors map[uint32]bool
 
 	closed bool
 
@@ -104,6 +110,7 @@ type UDPAssociation struct {
 	mu sync.RWMutex
 
 	closed bool
+	done   chan struct{} // guarded by mu; closed exactly once
 
 	lastActivity time.Time
 
@@ -116,6 +123,7 @@ type UDPAssociation struct {
 	// sync.Once across that nested call deadlocks (found by
 	// udp_panic_regression_test.go, 2026-12-18).
 	abortOnce sync.Once
+	abortErr  error
 }
 
 // NewUDPServerManager creates a server-side UDP forwarding manager.
@@ -130,7 +138,9 @@ func NewUDPServerManager(
 	)
 }
 
-// NewUDPClientManager creates a client-side UDP association manager.
+// NewUDPClientManager returns the session-owned client manager. SOCKS5
+// relays share it and must close only their own associations. The first
+// caller supplies the idle timeout for explicit manager-wide sweeps.
 func NewUDPClientManager(
 	session *Session,
 	idleTimeout time.Duration,
@@ -168,10 +178,26 @@ func newUDPManager(
 		)
 	}
 
-	if !session.Healthy() {
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	if session.closed {
 		return nil, ErrSessionClosed
 	}
-
+	if session.draining.Load() || time.Since(session.createdAt) >= session.maxLifetime {
+		return nil, ErrSessionExpired
+	}
+	if negotiated := session.udpCloseRole.Load(); negotiated != 0 && negotiated != uint32(role) {
+		return nil, errors.New("UDP manager role differs from negotiated session role")
+	}
+	if current := session.udpManager.Load(); current != nil {
+		if current.role != role {
+			return nil, errors.New("session already has a different UDP manager role")
+		}
+		if current.ctx.Err() != nil {
+			return nil, ErrUDPManagerClosed
+		}
+		return current, nil
+	}
 	ctx, cancel := context.WithCancel(session.ctx)
 
 	manager := &UDPManager{
@@ -190,7 +216,7 @@ func newUDPManager(
 	// Route incoming CmdUDP frames for this session to this
 	// manager. Without this, responses are silently dropped by
 	// the session frame dispatcher.
-	session.AttachUDPManager(manager)
+	session.udpManager.Store(manager)
 
 	return manager, nil
 
@@ -231,51 +257,52 @@ func (m *UDPManager) OpenClient(
 		return nil, err
 	}
 
+	assoc, err := m.openClient(ctx, target, nil)
+	if err != ErrSessionCapacity || !m.session.udpCloseEnabled(udpRoleClient) {
+		return assoc, err
+	}
+	return m.retryAfterUDPClose(ctx, target)
+}
+
+// The manager protects routing. Only the session lock protects capacity.
+// Never acquire the manager lock from a session critical section.
+func (m *UDPManager) openClient(ctx context.Context, target protocol.Address, reservation *sessionEntry) (*UDPAssociation, error) {
+	s := m.session
+	// Unlike TCP there is no SYNACK to fence the first UDP datagram.
+	// Never send it under unconfirmed cached limits. Wait without
+	// holding either lock and revalidate the reservation on conversion.
+	if s.settingsConfirm != nil {
+		select {
+		case <-s.settingsConfirm:
+		case <-ctx.Done():
+		case <-m.ctx.Done():
+		}
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-
-	if m.closed {
+	s.mu.Lock()
+	if m.closed || m.ctx.Err() != nil || s.udpManager.Load() != m {
+		if reservation != nil {
+			reservation.releaseLocked()
+		}
+		s.mu.Unlock()
 		return nil, ErrUDPManagerClosed
 	}
-
-	m.session.mu.Lock()
-
-	if m.session.closed {
-		m.session.mu.Unlock()
-		return nil, ErrSessionClosed
+	if s.udpUnconfirmed != 0 {
+		if reservation != nil {
+			reservation.releaseLocked()
+		}
+		s.mu.Unlock()
+		return nil, ErrUDPCloseUnconfirmed
 	}
-
-	if time.Since(m.session.createdAt) >=
-		m.session.maxLifetime {
-		m.session.mu.Unlock()
-		return nil, ErrSessionExpired
+	streamID, err := s.allocateIDLocked(ctx, reservation)
+	if err != nil {
+		s.mu.Unlock()
+		return nil, err
 	}
-
-	if len(m.session.streams)+len(m.associations) >=
-		m.session.maxStreams {
-		m.session.mu.Unlock()
-		return nil, ErrSessionCapacity
-	}
-
-	if m.session.totalStreams >=
-		m.session.reuseLimit {
-		m.session.mu.Unlock()
-		return nil, ErrSessionReuseLimit
-	}
-
-	streamID := m.session.nextStreamID
-
-	if streamID == 0 ||
-
-		streamID > protocol.MaxStreamID-2 {
-		m.session.mu.Unlock()
-		return nil, ErrStreamIDExhausted
-	}
-
-	m.session.nextStreamID += 2
-	m.session.totalStreams++
-
-	m.session.mu.Unlock()
+	s.clientUDP++
+	s.udpIssued++
+	s.mu.Unlock()
 
 	association := &UDPAssociation{
 		manager:  m,
@@ -320,6 +347,9 @@ func (m *UDPManager) HandleFrame(
 		return ErrUDPInvalidFrame
 	}
 
+	if m.role == udpRoleServer && m.session.udpCloseEnabled(udpRoleServer) {
+		return m.enqueueServerDatagram(frame)
+	}
 	target, datagram, err := DecodeUDPDatagram(
 		frame.Payload,
 	)
@@ -350,7 +380,10 @@ func (m *UDPManager) HandleFrame(
 // Called with m.mu held. Keep the session ceiling even when the
 // configured UDP limit is larger.
 func (m *UDPManager) atAssociationLimit() bool {
-	return len(m.associations) >= m.session.maxStreams ||
+	m.session.mu.Lock()
+	limit := m.session.maxStreams
+	m.session.mu.Unlock()
+	return len(m.associations) >= limit ||
 		m.maxAssociations > 0 && len(m.associations) >= m.maxAssociations
 }
 
@@ -407,6 +440,10 @@ func (m *UDPManager) createServerAssociation(
 	streamID uint32,
 	target protocol.Address,
 ) (*UDPAssociation, error) {
+	return m.createServerAssociationContext(m.ctx, streamID, target)
+}
+
+func (m *UDPManager) createServerAssociationContext(ctx context.Context, streamID uint32, target protocol.Address) (*UDPAssociation, error) {
 	if err := target.Validate(); err != nil {
 		return nil, err
 	}
@@ -446,11 +483,7 @@ func (m *UDPManager) createServerAssociation(
 		KeepAlive: 30 * time.Second,
 	}
 
-	conn, err := dialer.DialContext(
-		m.ctx,
-		"udp",
-		target.String(),
-	)
+	conn, err := egress.DialContext(ctx, dialer, "udp", target)
 	if err != nil {
 		return nil, fmt.Errorf(
 			"dial UDP destination %s: %w",
@@ -476,17 +509,16 @@ func (m *UDPManager) createServerAssociation(
 
 	m.mu.Lock()
 
-	if m.closed {
+	if m.closed || ctx.Err() != nil {
 		m.mu.Unlock()
-		_ = conn.Close()
-
+		m.discardUnpublished(streamID, conn)
 		return nil, ErrUDPManagerClosed
 	}
 
 	if existing := m.associations[streamID]; existing != nil {
 		m.mu.Unlock()
 
-		_ = conn.Close()
+		m.discardUnpublished(streamID, conn)
 
 		if !sameUDPAddress(existing.target, target) {
 			return nil, ErrUDPAddressMismatch
@@ -498,14 +530,14 @@ func (m *UDPManager) createServerAssociation(
 	// DNS or dialing may have crossed the absolute expiry boundary.
 	if time.Since(m.session.createdAt) >= m.session.maxLifetime {
 		m.mu.Unlock()
-		_ = conn.Close()
+		m.discardUnpublished(streamID, conn)
 		return nil, ErrSessionExpired
 	}
 
 	// Another dial may have filled the last slot while m.mu was released.
 	if m.atAssociationLimit() {
 		m.mu.Unlock()
-		_ = conn.Close()
+		m.discardUnpublished(streamID, conn)
 		return nil, ErrSessionCapacity
 	}
 	m.associations[streamID] = association
@@ -621,10 +653,10 @@ func (a *UDPAssociation) serverReadLoop() {
 			Payload:  payload,
 		}
 
-		if err := a.manager.session.sendFrame(
-			a.manager.ctx,
-			frame,
-		); err != nil {
+		// A reply blocked behind a full TLS queue must also be woken
+		// when this individual socket is swept or replaced.
+		if err := a.manager.session.sendFrameUntil(a.manager.ctx, a.manager.associationDone(a), frame); err != nil {
+			a.manager.session.counters.IncUDPDatagramsDropped()
 			return
 		}
 
@@ -691,10 +723,10 @@ func (a *UDPAssociation) Send(
 		Payload:  payload,
 	}
 
-	if err := a.manager.session.sendFrame(
-		ctx,
-		frame,
-	); err != nil {
+	if err := a.manager.session.sendFrameUntil(ctx, a.manager.associationDone(a), frame); err != nil {
+		if errors.Is(err, ErrStreamClosed) {
+			return ErrUDPAssociationClosed
+		}
 		return fmt.Errorf(
 			"send UDP frame: %w",
 			err,
@@ -769,9 +801,9 @@ func (a *UDPAssociation) deliver(
 	}
 
 	a.lastActivity = time.Now()
-
-	a.mu.Unlock()
-
+	// This send is nonblocking. Keep it atomic with the closed check so
+	// Close cannot drain recv before a late sender deposits its copy.
+	defer a.mu.Unlock()
 	select {
 	case a.recv <- copyData:
 		return nil
@@ -787,9 +819,11 @@ func (a *UDPAssociation) deliver(
 }
 
 // writeDatagram writes one datagram to the connected UDP socket.
-func (a *UDPAssociation) writeDatagram(
-	datagram []byte,
-) error {
+func (a *UDPAssociation) writeDatagram(datagram []byte) error {
+	return a.writeDatagramUntil(datagram, time.Time{})
+}
+
+func (a *UDPAssociation) writeDatagramUntil(datagram []byte, closeAt time.Time) error {
 	if a == nil {
 		return ErrUDPAssociationClosed
 	}
@@ -815,6 +849,14 @@ func (a *UDPAssociation) writeDatagram(
 		return ErrUDPAssociationClosed
 	}
 
+	// UDP socket backpressure must not pin an association indefinitely.
+	deadline := time.Now().Add(defaultUDPWriteTimeout)
+	if !closeAt.IsZero() && closeAt.Before(deadline) {
+		deadline = closeAt
+	}
+	if err := conn.SetWriteDeadline(deadline); err != nil {
+		return err
+	}
 	n, err := conn.Write(datagram)
 	if err != nil {
 		return fmt.Errorf(
@@ -859,6 +901,14 @@ func (a *UDPAssociation) LastActivity() time.Time {
 	return a.lastActivity
 }
 
+// Session returns the owner of this association.
+func (a *UDPAssociation) Session() *Session {
+	if a == nil || a.manager == nil {
+		return nil
+	}
+	return a.manager.session
+}
+
 // StreamID returns the association's logical stream ID.
 func (a *UDPAssociation) StreamID() uint32 {
 	if a == nil {
@@ -877,7 +927,9 @@ func (a *UDPAssociation) Destination() protocol.Address {
 	return a.target
 }
 
-// Close closes the association and removes it from the manager.
+// Close stops local delivery immediately. On negotiated sessions it
+// initiates an asynchronous CLOSE. The pool retains the slot until ACK or
+// quarantines the transport for new UDP after the acknowledgement deadline.
 func (a *UDPAssociation) Close() error {
 	if a == nil {
 		return nil
@@ -886,15 +938,8 @@ func (a *UDPAssociation) Close() error {
 	a.closeOnce.Do(func() {
 		a.mu.Lock()
 
-		a.closed = true
-
-		conn := a.conn
-
+		a.markClosedLocked()
 		a.mu.Unlock()
-
-		if conn != nil {
-			_ = conn.Close()
-		}
 
 		a.manager.removeAssociation(a)
 
@@ -914,89 +959,92 @@ func (a *UDPAssociation) Close() error {
 
 // abort terminates an association without recursively removing it.
 
-func (a *UDPAssociation) abort() {
+func (a *UDPAssociation) abort() error {
 	if a == nil {
-		return
+		return nil
 	}
 
 	a.abortOnce.Do(func() {
 		a.mu.Lock()
 
-		a.closed = true
+		a.markClosedLocked()
 
 		conn := a.conn
 
 		a.mu.Unlock()
 
 		if conn != nil {
-			_ = conn.Close()
+			a.abortErr = conn.Close()
 		}
 	})
+	return a.abortErr
 }
 
-// removeAssociation removes an association from the manager.
-func (m *UDPManager) removeAssociation(association *UDPAssociation) {
-	if m == nil {
+// detachLocked checks identity and (for sweeps) last activity atomically
+// with closing the association. Socket Close runs outside both locks.
+func (m *UDPManager) detachLocked(a *UDPAssociation, cutoff time.Time) bool {
+	if m.associations[a.streamID] != a {
+		return false
+	}
+	a.mu.Lock()
+	if !cutoff.IsZero() && a.lastActivity.After(cutoff) {
+		a.mu.Unlock()
+		return false
+	}
+	a.markClosedLocked()
+	a.mu.Unlock()
+	delete(m.associations, a.streamID)
+	if m.role == udpRoleClient {
+		m.session.mu.Lock()
+		m.session.closeClientUDPLocked(a.streamID)
+		m.session.mu.Unlock()
+	} else if m.session.udpCloseEnabled(udpRoleServer) {
+		// An independently failing read loop can race an explicit CLOSE.
+		// Keep the generation charged until socket teardown completes.
+		m.queueUDPRetireLocked(a, false)
+	}
+	return true
+}
+
+func (m *UDPManager) removeAssociation(a *UDPAssociation) {
+	if m == nil || a == nil {
 		return
 	}
-
 	m.mu.Lock()
-
-	// A previous socket's read loop can exit after the ID was reused.
-	if m.associations[association.streamID] == association {
-		delete(m.associations, association.streamID)
-	}
-
+	removed := m.detachLocked(a, time.Time{})
 	m.mu.Unlock()
-	m.session.wakeDrain()
-
-	if association != nil {
-		association.abort()
+	if removed {
+		m.session.wakeDrain()
+	}
+	// Negotiated server teardown belongs to the reaper. Never make
+	// the read/write worker wait on a slow socket close.
+	if !m.session.udpCloseEnabled(udpRoleServer) {
+		a.abort()
 	}
 }
 
-// associationDone returns a channel closed when the association
-// is removed or its manager terminates.
-func (m *UDPManager) associationDone(
-	association *UDPAssociation,
-) <-chan struct{} {
-	ch := make(chan struct{})
+// markClosedLocked transitions the association and wakes all receivers. Caller
+// holds a.mu. Lazily-created done channels also support test fixtures.
+func (a *UDPAssociation) markClosedLocked() {
+	if a.closed {
+		return
+	}
+	a.closed = true
+	if a.done != nil {
+		close(a.done)
+	}
+}
 
-	go func() {
-		ticker := time.NewTicker(time.Second)
-		defer ticker.Stop()
-
-		for {
-			select {
-			case <-m.ctx.Done():
-				return
-
-			case <-m.session.done:
-				return
-
-			case <-ticker.C:
-				m.mu.RLock()
-
-				current := m.associations[association.streamID]
-
-				m.mu.RUnlock()
-
-				if current != association {
-					return
-				}
-
-				association.mu.RLock()
-				closed := association.closed
-				association.mu.RUnlock()
-
-				if closed {
-					return
-				}
-			}
+func (m *UDPManager) associationDone(a *UDPAssociation) <-chan struct{} {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.done == nil {
+		a.done = make(chan struct{})
+		if a.closed {
+			close(a.done)
 		}
-	}()
-
-	return ch
+	}
+	return a.done
 }
 
 // SweepIdle removes associations that have been idle longer
@@ -1008,31 +1056,23 @@ func (m *UDPManager) SweepIdle() int {
 		return 0
 	}
 
-	now := time.Now()
-
-	m.mu.RLock()
-
-	stale := make([]*UDPAssociation, 0)
-
-	for _, association := range m.associations {
-		association.mu.RLock()
-
-		idle := now.Sub(association.lastActivity)
-
-		association.mu.RUnlock()
-
-		if idle >= m.idleTimeout {
-
-			stale = append(stale, association)
+	cutoff := time.Now().Add(-m.idleTimeout)
+	var stale []*UDPAssociation
+	m.mu.Lock()
+	for _, a := range m.associations {
+		if m.detachLocked(a, cutoff) {
+			stale = append(stale, a)
 		}
 	}
-
-	m.mu.RUnlock()
-
-	for _, association := range stale {
-		m.removeAssociation(association)
+	m.mu.Unlock()
+	if len(stale) != 0 {
+		m.session.wakeDrain()
 	}
-
+	if !m.session.udpCloseEnabled(udpRoleServer) {
+		for _, a := range stale {
+			a.abort()
+		}
+	}
 	return len(stale)
 }
 
@@ -1067,14 +1107,18 @@ func (m *UDPManager) Close() error {
 		)
 
 		for _, association := range m.associations {
-			associations = append(
-				associations,
-				association,
-			)
+			// The last reaper Add is under m.mu, before Wait below.
+			m.detachLocked(association, time.Time{})
+			if !m.session.udpCloseEnabled(udpRoleServer) {
+				associations = append(associations, association)
+			}
 		}
-
-		clear(m.associations)
-
+		if m.role == udpRoleClient {
+			s := m.session
+			s.mu.Lock()
+			s.udpManager.CompareAndSwap(m, nil)
+			s.mu.Unlock()
+		}
 		m.mu.Unlock()
 		m.session.wakeDrain()
 

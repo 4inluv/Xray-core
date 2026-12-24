@@ -37,10 +37,8 @@ func (v V2Settings) Validate() error {
 }
 
 func advertiseV2(p config.ProtocolConfig, pad config.PaddingConfig) *V2Settings {
-	return &V2Settings{
-		StreamWindow: p.InitialStreamWindow, SessionWindow: p.InitialSessionWindow,
-		MaxFrameSize: p.MaxFrameSize, PaddingMode: pad.Mode,
-	}
+	return &V2Settings{StreamWindow: p.InitialStreamWindow, SessionWindow: p.InitialSessionWindow,
+		MaxFrameSize: p.MaxFrameSize, PaddingMode: pad.Mode}
 }
 
 type sessionOptions struct {

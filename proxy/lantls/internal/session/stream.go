@@ -7,11 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/xtls/xray-core/proxy/lantls/internal/egress"
 	"github.com/xtls/xray-core/proxy/lantls/internal/metrics"
 	"github.com/xtls/xray-core/proxy/lantls/internal/protocol"
 )
@@ -100,6 +102,20 @@ type Session struct {
 
 	nextStreamID uint32
 	totalStreams int
+	// Client-side admission, including direct opens on a pooled session.
+	poolEntry *sessionEntry
+	clientUDP int
+	udpIssued int // distinct client UDP IDs allocated on this transport
+
+	// Zero until this transport confirms UDP_CLOSE. The following maps,
+	// counters and generation state are protected by mu.
+	udpCloseOffered bool
+	udpCloseRole    atomic.Uint32
+	udpWaiting      map[uint32]*time.Timer
+	udpSlotChanged  chan struct{} // allocated only for direct manager waiters
+	udpUnconfirmed  int           // slots with an uncertain peer teardown
+	serverUDP       int
+	udpStates       []byte
 
 	closed      bool
 	terminalErr error
@@ -342,9 +358,27 @@ func (s *Session) SetPaddingUpdateController(c *PaddingUpdateController) {
 // AttachUDPManager attaches the UDP association manager that
 // handles CmdUDP frames for this session.
 func (s *Session) AttachUDPManager(m *UDPManager) {
-	if s != nil {
-		s.udpManager.Store(m)
+	if s != nil && m != nil && m.session == s {
+		m.mu.RLock()
+		defer m.mu.RUnlock()
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if !s.closed && !m.closed {
+			s.udpManager.CompareAndSwap(nil, m)
+		}
 	}
+}
+
+// isClosed reports whether session teardown has begun.
+func (s *Session) isClosed() bool {
+	if s == nil {
+		return true
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.closed
 }
 
 // Healthy reports whether the session transport is usable.
@@ -352,23 +386,12 @@ func (s *Session) Healthy() bool {
 	if s == nil {
 		return false
 	}
-
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	if s.closed {
-		return false
-	}
-
-	if time.Since(s.createdAt) >= s.maxLifetime {
-		return false
-	}
-
-	return true
-
+	return !s.closed && !s.draining.Load() && time.Since(s.createdAt) < s.maxLifetime
 }
 
-// Load returns the number of active logical streams.
+// Load returns the TCP stream count. Admission also accounts for UDP and reservations.
 func (s *Session) Load() int {
 	if s == nil {
 		return 0
@@ -385,28 +408,10 @@ func (s *Session) CanOpenStream() bool {
 	if s == nil {
 		return false
 	}
-
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	if s.closed {
-		return false
-	}
-
-	if time.Since(s.createdAt) >= s.maxLifetime {
-		return false
-	}
-
-	if len(s.streams) >= s.maxStreams {
-		return false
-	}
-
-	if s.totalStreams >= s.reuseLimit {
-		return false
-
-	}
-
-	return true
+	_, err := s.admissionLocked()
+	return err == nil
 }
 
 // CreatedAt returns the session creation time.
@@ -444,6 +449,10 @@ func (s *Session) Done() <-chan struct{} {
 
 // sendFrame queues a frame for serialized transmission.
 func (s *Session) sendFrame(ctx context.Context, frame *protocol.Frame) error {
+	return s.sendFrameUntil(ctx, nil, frame)
+}
+
+func (s *Session) sendFrameUntil(ctx context.Context, done <-chan struct{}, frame *protocol.Frame) error {
 	if s == nil {
 		return ErrSessionClosed
 	}
@@ -456,7 +465,7 @@ func (s *Session) sendFrame(ctx context.Context, frame *protocol.Frame) error {
 	if err := frame.Validate(s.maxFrameSize); err != nil {
 		return err
 	}
-	return s.queue.enqueue(ctx, s.done, nil, frame)
+	return s.queue.enqueue(ctx, s.done, done, frame)
 }
 
 // writeLoop is the only goroutine allowed to write protocol frames
@@ -512,8 +521,8 @@ func (s *Session) writeLoop() {
 		frame, wake := s.queue.pop()
 		if frame == nil {
 			// Only the writer knows that the final FIN and any buffered
-			// data have reached the transport. Recheck after reading Load.
-			if s.draining.Load() && s.Load() == 0 && s.udpManager.Load().Count() == 0 && !s.queue.hasPending() {
+			// data have reached the transport. Recheck the queue last.
+			if s.draining.Load() && s.canFinishWrites() && !s.udpManager.Load().hasWork() && !s.queue.hasPending() {
 				if flush() {
 					s.fail(ErrSessionExpired)
 				}
@@ -568,7 +577,10 @@ func (s *Session) writeLoop() {
 		// no added latency. This is also what makes TLS record
 		// sizes load-dependent: small when idle, up to the 16KiB
 		// record maximum under load.
-		if !s.queue.hasPending() && !flush() {
+		// UDP capacity handoff has an ACK deadline. Flush both ends of
+		// that exchange even with a continuous backlog on other IDs.
+		handoff := frame.Command == protocol.CmdUDPClose || frame.Command == protocol.CmdUDPCloseAck
+		if (handoff || !s.queue.hasPending()) && !flush() {
 			return
 		}
 		s.lastActivity.Store(time.Now().UnixNano())
@@ -588,15 +600,29 @@ func (s *Session) readLoop() {
 		)
 
 		if err != nil {
-			if !errors.Is(err, io.EOF) {
-				s.counters.IncProtocolErrors()
+			// Only EOF between complete frames is graceful. Truncated
+			// headers can wrap io.EOF and must take the failure path.
+			if err == io.EOF {
+				s.udpManager.Load().drainOnEOF()
+				s.fail(io.EOF)
+			} else {
+				// A local teardown (heartbeat failure, session
+				// expiry, server shutdown) closes the connection
+				// under the blocked read, and the error that
+				// wakes readLoop is then an echo of our own
+				// close, not a peer protocol violation. Counting
+				// it would report one phantom protocol error for
+				// every locally closed session, so only errors
+				// observed while the session is still open are
+				// counted.
+				if !s.isClosed() && !errors.Is(err, net.ErrClosed) {
+					s.counters.IncProtocolErrors()
+				}
 
 				s.fail(fmt.Errorf(
 					"read session frame: %w",
 					err,
 				))
-			} else {
-				s.fail(io.EOF)
 			}
 
 			return
@@ -613,7 +639,7 @@ func (s *Session) readLoop() {
 			s.lastRealActivity.Store(time.Now().UnixNano())
 		}
 
-		if err := s.handleFrame(frame); err != nil {
+		if err := s.dispatchFrame(frame); err != nil {
 			s.fail(fmt.Errorf(
 				"handle session frame: %w",
 				err,
@@ -696,11 +722,14 @@ func (s *Session) handleFrame(
 		// any SYNACK, so no stream data can precede the
 		// correction. On every other session the frame is
 		// unexpected and ignored, as before.
-		if s.settingsConfirm == nil {
+		if s.settingsConfirm == nil || stopped(s.settingsConfirm) {
 			return nil
 		}
 
 		return s.applyServerSettings(frame)
+
+	case protocol.CmdUDPClose, protocol.CmdUDPCloseAck:
+		return s.handleUDPCloseFrame(frame)
 
 	case protocol.CmdUDP:
 		if m := s.udpManager.Load(); m != nil {
@@ -745,46 +774,23 @@ func (s *Session) OpenStream(
 		return nil, err
 	}
 
+	return s.openStream(ctx, destination, nil)
+}
+
+// Callers validate ctx and destination before taking a reservation.
+func (s *Session) openStream(ctx context.Context, destination protocol.Address, reservation *sessionEntry) (*Stream, error) {
 	s.mu.Lock()
-
-	if s.closed {
+	streamID, err := s.allocateIDLocked(ctx, reservation)
+	if err != nil {
 		s.mu.Unlock()
-		return nil, ErrSessionClosed
+		return nil, err
 	}
-
-	if time.Since(s.createdAt) >= s.maxLifetime {
-		s.mu.Unlock()
-		return nil, ErrSessionExpired
-	}
-
-	if len(s.streams) >= s.maxStreams {
-		s.mu.Unlock()
-		return nil, ErrSessionCapacity
-	}
-
-	if s.totalStreams >= s.reuseLimit {
-		s.mu.Unlock()
-		return nil, ErrSessionReuseLimit
-	}
-
-	streamID := s.nextStreamID
-
-	if streamID == 0 ||
-		streamID > protocol.MaxStreamID-2 {
-		s.mu.Unlock()
-		return nil, ErrStreamIDExhausted
-	}
-
-	s.nextStreamID += 2
-
 	stream := newStream(s, streamID)
 
 	responseCh := make(chan synResult, 1)
 
 	s.streams[streamID] = stream
 	s.pending[streamID] = responseCh
-
-	s.totalStreams++
 
 	s.counters.IncStreamsOpened()
 	s.counters.AddActiveStreams(1)
@@ -922,9 +928,7 @@ func (s *Session) handleIncomingSYN(
 		)
 	}
 
-	if time.Since(s.createdAt) >= s.maxLifetime ||
-		len(s.streams) >= s.maxStreams ||
-		s.totalStreams >= s.reuseLimit {
+	if _, err := s.admissionLocked(); err != nil || s.udpStateLocked(frame.StreamID) != udpUnknown {
 		s.mu.Unlock()
 
 		response, _ := protocol.NewSYNACK(
@@ -981,7 +985,9 @@ func (s *Session) handleIncomingSYN(
 
 		status := protocol.SYNACKStatusOK
 
-		if err != nil {
+		if errors.Is(err, egress.ErrDenied) {
+			status = protocol.SYNACKStatusRejected
+		} else if err != nil {
 			status = protocol.SYNACKStatusFailed
 		}
 
@@ -1135,6 +1141,7 @@ func (s *Session) removeStream(id uint32) {
 
 	if _, exists := s.streams[id]; exists {
 		s.retired[id] = struct{}{}
+		s.notifyPoolLocked()
 
 		s.counters.IncStreamsClosed()
 		s.counters.AddActiveStreams(-1)
@@ -1155,6 +1162,17 @@ func (s *Session) wakeDrain() {
 	}
 }
 
+// Pool retirement and the absolute expiry timer can race. Fence new
+// admissions under the same lock and count absolute expiration only once.
+func (s *Session) beginDrainLocked(expired bool) {
+	if !s.draining.Load() {
+		s.draining.Store(true)
+		if expired {
+			s.counters.IncSessionsExpired()
+		}
+	}
+}
+
 // expiryLoop uses absolute deadlines. New opens check the same age even
 // if this goroutine has not been scheduled yet.
 func (s *Session) expiryLoop() {
@@ -1166,8 +1184,9 @@ func (s *Session) expiryLoop() {
 		return
 	case <-timer.C:
 	}
-	s.counters.IncSessionsExpired()
-	s.draining.Store(true)
+	s.mu.Lock()
+	s.beginDrainLocked(true)
+	s.mu.Unlock()
 	s.wakeDrain()
 	timer.Reset(time.Until(expiry.Add(sessionDrainGrace)))
 	select {
@@ -1211,6 +1230,14 @@ func (s *Session) shutdown() {
 		s.mu.Lock()
 
 		s.closed = true
+		for _, timer := range s.udpWaiting {
+			timer.Stop()
+		}
+		s.udpWaiting = nil
+		s.notifyPoolLocked()
+
+		reason := s.terminalErr
+		totalStreams := s.totalStreams
 
 		for id, stream := range s.streams {
 			if stream != nil {
@@ -1239,11 +1266,22 @@ func (s *Session) shutdown() {
 
 		s.mu.Unlock()
 
+		// Underlying network errors can contain both endpoint addresses.
+		// Keep the original error for callers, never interpolate it here.
+		log.Printf(
+			"session closed: reason=%s lifetime=%s streams=%d",
+			LogReason(reason),
+			time.Since(s.createdAt).Round(time.Millisecond),
+			totalStreams,
+		)
+
 		s.cancel()
 
 		close(s.done)
 		s.queue.release()
-
+		if m := s.udpManager.Load(); m != nil && m.role == udpRoleClient {
+			_ = m.Close()
+		}
 		s.closeErr = s.conn.Close()
 	})
 }

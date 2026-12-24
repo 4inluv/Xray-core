@@ -13,6 +13,7 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -261,6 +262,11 @@ func writeTestFile(t *testing.T, dir, name string, data []byte) string {
 
 func newNegotiationFixture(t *testing.T) *negotiationFixture {
 	t.Helper()
+	return newNegotiationFixtureWithUDP(t, false)
+}
+
+func newNegotiationFixtureWithUDP(t *testing.T, enabled bool) *negotiationFixture {
+	t.Helper()
 
 	dir := t.TempDir()
 
@@ -346,6 +352,7 @@ func newNegotiationFixture(t *testing.T) *negotiationFixture {
 	networkCfg := config.NetworkConfig{DialTimeoutSeconds: 5, HandshakeTimeoutSeconds: 5, TCPKeepaliveSeconds: 60}
 
 	serverCfg := &config.ServerConfig{
+		UDP:              config.UDPConfig{Enabled: enabled, MaxDatagramSize: 65507, IdleTimeoutSeconds: 60, MaxAssociations: 64},
 		DeploymentID:     "test",
 		RelayBufferSize:  262144,
 		Padding:          paddingCfg,
@@ -370,6 +377,11 @@ func newNegotiationFixture(t *testing.T) *negotiationFixture {
 		},
 	}
 
+	if enabled {
+		serverCfg.Protocol.MaxStreamsPerSession = 2
+		serverCfg.UDP.MaxAssociations = 1
+		serverCfg.EgressAllow = []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")}
+	}
 	serverTLS, err := transport.NewServerTLSConfig(serverCfg.TLS)
 	if err != nil {
 		t.Fatalf("server TLS: %v", err)

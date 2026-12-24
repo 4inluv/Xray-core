@@ -25,7 +25,11 @@ const (
 	MaxSettingsPayload  = 4096
 
 	MinimumProtocolVersion byte = 1
-	CurrentProtocolVersion byte = 2
+	legacySettingsVersion  byte = 2
+	// Version 3 offers UDP_CLOSE + ACK in the existing max_version field.
+	// The two-step compatibility path deliberately advertises version 2.
+	udpCloseVersion        byte = 3
+	CurrentProtocolVersion byte = udpCloseVersion
 )
 
 var (
@@ -70,6 +74,8 @@ type ServerSettings struct {
 	MaxStreams uint32 `json:"max_streams"`
 
 	ReuseLimit uint32 `json:"reuse_limit"`
+
+	UDPClose bool `json:"udp_close,omitempty"`
 
 	V2 *V2Settings `json:"v2,omitempty"`
 }
@@ -129,6 +135,9 @@ func (s ClientSettings) Validate() error {
 
 // Validate validates server settings.
 func (s ServerSettings) Validate() error {
+	if s.UDPClose && s.V2 == nil {
+		return fmt.Errorf("%w: UDP_CLOSE requires v2 settings", ErrInvalidServerSettings)
+	}
 	if s.V2 != nil {
 		if err := s.V2.Validate(); err != nil {
 			return err
@@ -341,6 +350,7 @@ func NewClientSettingsFrame(
 		StreamID: protocol.ControlStreamID,
 		Payload:  payload,
 	}, nil
+
 }
 
 // NewServerSettingsFrame creates a server SETTINGS frame.
@@ -378,6 +388,7 @@ func ParseClientSettingsFrame(
 func ParseServerSettingsFrame(
 	frame *protocol.Frame,
 ) (ServerSettings, error) {
+
 	var zero ServerSettings
 
 	if frame == nil ||
@@ -413,6 +424,11 @@ func NegotiateServerSettings(
 		return ServerSettings{}, err
 	}
 
+	// Both legacy schemas disallow unknown JSON fields. Only a client
+	// explicitly offering version 3 in its initial V2 exchange may see
+	// the new confirmation field. False is omitted from the wire.
+	configured.UDPClose = configured.UDPClose && client.MaxVersion >= udpCloseVersion &&
+		client.V2 != nil && configured.V2 != nil
 	if client.MaxVersion < 2 {
 		configured.V2 = nil
 	}

@@ -27,10 +27,8 @@ type fairQueue struct {
 }
 
 func newFairQueue(maxStreams int) *fairQueue {
-	return &fairQueue{
-		space: make(chan struct{}), wake: make(chan struct{}, 1), queues: make(map[uint32][]*protocol.Frame),
-		updates: make(map[uint32]uint32), controlLimit: 4*maxStreams + defaultWriteQueueSize,
-	}
+	return &fairQueue{space: make(chan struct{}), wake: make(chan struct{}, 1), queues: make(map[uint32][]*protocol.Frame),
+		updates: make(map[uint32]uint32), controlLimit: 4*maxStreams + defaultWriteQueueSize}
 }
 
 func (q *fairQueue) notifyWriterLocked() {
@@ -66,14 +64,29 @@ func (q *fairQueue) enqueue(ctx context.Context, sessionDone, streamDone <-chan 
 			return ErrStreamClosed
 		}
 		q.mu.Lock()
-		if q.closed || stopped(sessionDone) || stopped(streamDone) {
+		if q.closed || stopped(sessionDone) {
 			q.mu.Unlock()
 			return ErrSessionClosed
+		}
+		if stopped(streamDone) {
+			q.mu.Unlock()
+			return ErrStreamClosed
 		}
 		frames := q.queues[f.StreamID]
 		data := f.IsDataFrame()
 		if !data || (len(frames) < 2 && q.dataCount < defaultWriteQueueSize) {
-			if !data && q.controlCount >= q.controlLimit {
+			// An authenticated peer can repeat CLOSE for unknown IDs.
+			// Coalesce adjacent ACKs and reserve at least half the existing
+			// control budget for TCP FIN/RST, heartbeats and other controls.
+			limit := q.controlLimit
+			if f.Command == protocol.CmdUDPCloseAck {
+				if n := len(frames); n > 0 && frames[n-1].Command == f.Command {
+					q.mu.Unlock()
+					return nil
+				}
+				limit /= 2
+			}
+			if !data && q.controlCount >= limit {
 				q.mu.Unlock()
 				return errors.New("session control queue limit exceeded")
 			}

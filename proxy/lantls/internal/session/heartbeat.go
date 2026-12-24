@@ -26,6 +26,21 @@ const (
 	DefaultHeartbeatMin     = 30 * time.Second
 	DefaultHeartbeatMax     = 90 * time.Second
 	DefaultHeartbeatTimeout = 15 * time.Second
+
+	// DefaultHeartbeatMissLimit is the number of consecutive
+	// heartbeat response timeouts Run tolerates before giving
+	// up on the session. A single missed response only counts
+	// as a heartbeat failure; the session is torn down only
+	// once this many misses happen in a row.
+	DefaultHeartbeatMissLimit = 3
+
+	// maxHeartbeatMissLimit bounds SetMissLimit and the
+	// heartbeat_miss_limit configuration value.
+	maxHeartbeatMissLimit = 100
+
+	// maxExpiredHeartbeats bounds how many timed-out heartbeat
+	// IDs are remembered for late-response recognition.
+	maxExpiredHeartbeats = 128
 )
 
 // HeartbeatSendFunc sends a protocol frame through the session writer.
@@ -37,6 +52,7 @@ type HeartbeatController struct {
 	minInterval time.Duration
 	maxInterval time.Duration
 	timeout     time.Duration
+	missLimit   int
 
 	// counters receives heartbeat metrics. It is nil unless
 	// installed via SetCounters; all counter methods are
@@ -46,6 +62,12 @@ type HeartbeatController struct {
 	mu sync.Mutex
 
 	pending map[[protocol.HeartbeatPayloadSize]byte]chan struct{}
+
+	// expired remembers the IDs of heartbeats that already
+	// timed out, so a response that arrives late is still
+	// recognized as an answer instead of failing the session
+	// with a mismatch error.
+	expired map[[protocol.HeartbeatPayloadSize]byte]struct{}
 
 	closed bool
 }
@@ -85,6 +107,7 @@ func NewHeartbeatController(
 	}
 
 	if timeout <= 0 {
+
 		return nil, errors.New(
 			"heartbeat timeout must be positive",
 		)
@@ -94,8 +117,46 @@ func NewHeartbeatController(
 		minInterval: minInterval,
 		maxInterval: maxInterval,
 		timeout:     timeout,
+		missLimit:   DefaultHeartbeatMissLimit,
 		pending:     make(map[[protocol.HeartbeatPayloadSize]byte]chan struct{}),
+		expired:     make(map[[protocol.HeartbeatPayloadSize]byte]struct{}),
 	}, nil
+}
+
+// SetMissLimit sets how many consecutive heartbeat response
+// timeouts Run tolerates before giving up on the session.
+// It must be called before Run.
+func (h *HeartbeatController) SetMissLimit(limit int) error {
+	if h == nil {
+		return errors.New("heartbeat controller is nil")
+	}
+
+	if limit < 1 || limit > maxHeartbeatMissLimit {
+		return fmt.Errorf(
+			"heartbeat miss limit must be between 1 and %d",
+			maxHeartbeatMissLimit,
+		)
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	h.missLimit = limit
+
+	return nil
+}
+
+// MissLimit returns the number of consecutive heartbeat
+// response timeouts Run tolerates before giving up.
+func (h *HeartbeatController) MissLimit() int {
+	if h == nil {
+		return 0
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	return h.missLimit
 }
 
 // NewDefaultHeartbeatController creates a controller using
@@ -120,6 +181,7 @@ func (h *HeartbeatController) randomInterval() (time.Duration, error) {
 	difference := h.maxInterval - h.minInterval
 
 	if difference == 0 {
+
 		return h.minInterval, nil
 	}
 
@@ -157,6 +219,7 @@ func (h *HeartbeatController) registerPending(
 
 	if _, exists := h.pending[id]; exists {
 		return nil, ErrHeartbeatMismatch
+
 	}
 
 	ch := make(chan struct{})
@@ -232,12 +295,32 @@ func (h *HeartbeatController) SendHeartbeat(
 	case <-timer.C:
 		h.counters.IncHeartbeatFailures()
 
+		h.markExpired(id)
+
 		return ErrHeartbeatTimeout
 
 	case <-ctx.Done():
 
 		return ctx.Err()
 	}
+}
+
+// markExpired moves a timed-out heartbeat out of the pending
+// set while remembering its ID, so that a response arriving
+// after the timeout is still recognized as an answer.
+func (h *HeartbeatController) markExpired(
+	id [protocol.HeartbeatPayloadSize]byte,
+) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	delete(h.pending, id)
+
+	if len(h.expired) >= maxExpiredHeartbeats {
+		h.expired = make(map[[protocol.HeartbeatPayloadSize]byte]struct{})
+	}
+
+	h.expired[id] = struct{}{}
 }
 
 // HandleFrame processes an incoming heartbeat frame.
@@ -308,6 +391,21 @@ func (h *HeartbeatController) HandleFrame(
 		responseCh, exists := h.pending[id]
 
 		if !exists {
+			if _, late := h.expired[id]; late {
+				// The response arrived after its heartbeat
+				// had already timed out. It still proves the
+				// peer is alive, so count it as an answer
+				// instead of failing the session on a
+				// mismatch.
+				delete(h.expired, id)
+
+				h.mu.Unlock()
+
+				h.counters.IncHeartbeatsReceived()
+
+				return nil
+			}
+
 			h.mu.Unlock()
 			return ErrHeartbeatMismatch
 
@@ -330,9 +428,16 @@ func (h *HeartbeatController) HandleFrame(
 
 // Run continuously sends heartbeats using randomized intervals.
 //
+// A heartbeat response timeout counts as one miss: the failure
+// is recorded in the metrics, but Run keeps going. Only when
+// the consecutive miss count reaches the miss limit (default
+// DefaultHeartbeatMissLimit) does Run give up and return the
+// timeout error, which is what tears the session down. Any
+// successful heartbeat resets the consecutive miss count.
+//
 // The function returns when:
 //   - The context is canceled.
-//   - The heartbeat response times out.
+//   - Consecutive heartbeat response timeouts reach the miss limit.
 //   - Sending a heartbeat fails.
 func (h *HeartbeatController) Run(
 	ctx context.Context,
@@ -349,6 +454,13 @@ func (h *HeartbeatController) Run(
 	if send == nil {
 		return errors.New("heartbeat sender cannot be nil")
 	}
+
+	missLimit := h.missLimit
+	if missLimit < 1 {
+		missLimit = DefaultHeartbeatMissLimit
+	}
+
+	misses := 0
 
 	for {
 		interval, err := h.randomInterval()
@@ -372,12 +484,25 @@ func (h *HeartbeatController) Run(
 		case <-timer.C:
 		}
 
-		if err := h.SendHeartbeat(ctx, send); err != nil {
-			return fmt.Errorf(
-				"heartbeat failed: %w",
-				err,
-			)
+		err = h.SendHeartbeat(ctx, send)
+		if err == nil {
+			misses = 0
+
+			continue
 		}
+
+		if errors.Is(err, ErrHeartbeatTimeout) {
+			misses++
+
+			if misses < missLimit {
+				continue
+			}
+		}
+
+		return fmt.Errorf(
+			"heartbeat failed: %w",
+			err,
+		)
 	}
 }
 
@@ -387,6 +512,7 @@ func (h *HeartbeatController) Run(
 func (h *HeartbeatController) Close() error {
 	if h == nil {
 		return nil
+
 	}
 
 	h.mu.Lock()

@@ -16,6 +16,7 @@ import (
 
 	"github.com/xtls/xray-core/proxy/lantls/internal/config"
 	"github.com/xtls/xray-core/proxy/lantls/internal/cryptox"
+	"github.com/xtls/xray-core/proxy/lantls/internal/egress"
 	"github.com/xtls/xray-core/proxy/lantls/internal/metrics"
 	"github.com/xtls/xray-core/proxy/lantls/internal/protocol"
 	"github.com/xtls/xray-core/proxy/lantls/internal/relay"
@@ -99,21 +100,15 @@ func loadPrivateKey(path string) (ed25519.PrivateKey, error) {
 		)
 	}
 
-	defer clear(data)
-
-	return ParseDevicePrivateKey(data)
-}
-
-// ParseDevicePrivateKey parses an Ed25519 private key from
-// PKCS#8 PEM bytes. It is exported for embeddings (such as the
-// Xray outbound adapter) that receive key material inline in
-// their own configuration rather than as a file.
-func ParseDevicePrivateKey(data []byte) (ed25519.PrivateKey, error) {
 	if len(data) > maxPrivateKeyFileSize {
+		clear(data)
+
 		return nil, errors.New(
 			"device private key file exceeds maximum size",
 		)
 	}
+
+	defer clear(data)
 
 	block, rest := pem.Decode(data)
 	if block == nil {
@@ -149,6 +144,7 @@ func ParseDevicePrivateKey(data []byte) (ed25519.PrivateKey, error) {
 	}
 
 	return append(ed25519.PrivateKey(nil), privateKey...), nil
+
 }
 
 // loadPublicKey loads an Ed25519 public key from PKIX PEM.
@@ -228,6 +224,7 @@ func NewServer(
 	masterSecret, err := cryptox.LoadMasterSecret(
 		cfg.MasterSecretFile,
 	)
+
 	if err != nil {
 		return nil, fmt.Errorf(
 			"load deployment master secret: %w",
@@ -732,7 +729,8 @@ func runServerSession(
 	}
 
 	configured := ServerSettings{
-		V2: advertiseV2(s.cfg.Protocol, s.cfg.Padding),
+		UDPClose: s.cfg.UDP.Enabled,
+		V2:       advertiseV2(s.cfg.Protocol, s.cfg.Padding),
 		IdleTimeoutSeconds: uint32(
 			s.cfg.Session.IdleTimeoutSeconds,
 		),
@@ -835,7 +833,11 @@ func runServerSession(
 
 	defer sess.Close()
 
+	if negotiated.UDPClose {
+		sess.udpCloseRole.Store(uint32(udpRoleServer))
+	}
 	sess.SetCounters(s.counters)
+	sess.ctx = egress.WithPolicy(sess.ctx, s.cfg.EgressAllow, s.counters)
 
 	s.mu.RLock()
 	handler := s.streamHandler
@@ -850,7 +852,7 @@ func runServerSession(
 		}
 	}
 
-	attachSessionControllers(sess)
+	attachSessionControllers(sess, s.cfg.Session.HeartbeatMissLimit)
 
 	if s.cfg.UDP.Enabled {
 		idle := time.Duration(
@@ -898,7 +900,11 @@ func udpSweepLoop(ctx context.Context, m *UDPManager) {
 
 // attachSessionControllers wires the per-session controllers:
 // padding shaping (with update support) and heartbeat keepalive.
-func attachSessionControllers(sess *Session) {
+//
+// heartbeatMissLimit is the number of consecutive heartbeat
+// response timeouts tolerated before the session is torn down;
+// a value below 1 leaves the controller at its default.
+func attachSessionControllers(sess *Session, heartbeatMissLimit int) {
 	if scheme, err := DefaultPaddingSchemeConfig(); err == nil {
 		if state, err := NewPaddingState(scheme); err == nil {
 			sess.SetPaddingState(state)
@@ -918,6 +924,10 @@ func attachSessionControllers(sess *Session) {
 		DefaultHeartbeatTimeout,
 	)
 	if err == nil {
+		if heartbeatMissLimit > 0 {
+			_ = hb.SetMissLimit(heartbeatMissLimit)
+		}
+
 		hb.SetCounters(sess.counters)
 
 		sess.SetHeartbeatController(hb)
@@ -929,6 +939,11 @@ func attachSessionControllers(sess *Session) {
 					return sess.sendFrame(sess.ctx, f)
 				},
 			); err != nil {
+				// Record the heartbeat error as the session's
+				// terminal reason before tearing down, so the
+				// session-closed log line names it.
+				sess.fail(err)
+
 				_ = sess.Close()
 			}
 		}()
@@ -994,6 +1009,13 @@ func NewClient(
 		)
 	}
 
+	effective, err := protocol.DeploymentWireSecret(masterSecret, cfg.DeploymentID)
+	clear(masterSecret)
+	if err != nil {
+		return nil, fmt.Errorf("derive deployment wire secret: %w", err)
+	}
+	masterSecret = effective
+
 	privateKey, err := loadPrivateKey(
 		cfg.Device.PrivateKeyFile,
 	)
@@ -1005,67 +1027,6 @@ func NewClient(
 			err,
 		)
 	}
-
-	return newClientWithMaterial(cfg, tlsConfig, masterSecret, privateKey)
-}
-
-// NewClientWithMaterial is NewClient for embeddings that hold
-// the deployment master secret (raw 32 bytes, as decoded from
-// its base64 form) and the device private key in memory instead
-// of in files. The caller retains ownership of the arguments;
-// they are copied before use.
-func NewClientWithMaterial(
-	cfg *config.ClientConfig,
-	tlsConfig *tls.Config,
-	masterSecret []byte,
-	privateKey ed25519.PrivateKey,
-) (*Client, error) {
-	if cfg == nil {
-		return nil, errors.New("client configuration cannot be nil")
-	}
-	cfgCopy := *cfg
-	cfg = &cfgCopy
-	if err := cfg.ApplyV2Defaults(); err != nil {
-		return nil, err
-	}
-
-	if tlsConfig == nil {
-		return nil, errors.New("TLS configuration cannot be nil")
-	}
-
-	if len(masterSecret) != cryptox.MasterSecretSize {
-		return nil, fmt.Errorf(
-			"%w: expected %d bytes, got %d",
-			cryptox.ErrInvalidMasterSecret,
-			cryptox.MasterSecretSize,
-			len(masterSecret),
-		)
-	}
-
-	if len(privateKey) != ed25519.PrivateKeySize {
-		return nil, ErrInvalidPrivateKey
-	}
-
-	return newClientWithMaterial(
-		cfg,
-		tlsConfig,
-		append([]byte(nil), masterSecret...),
-		append(ed25519.PrivateKey(nil), privateKey...),
-	)
-}
-
-func newClientWithMaterial(
-	cfg *config.ClientConfig,
-	tlsConfig *tls.Config,
-	masterSecret []byte,
-	privateKey ed25519.PrivateKey,
-) (*Client, error) {
-	effective, err := protocol.DeploymentWireSecret(masterSecret, cfg.DeploymentID)
-	clear(masterSecret)
-	if err != nil {
-		return nil, fmt.Errorf("derive deployment wire secret: %w", err)
-	}
-	masterSecret = effective
 
 	tlsClone, err := transport.CloneTLSConfig(tlsConfig)
 	if err != nil {
@@ -1184,6 +1145,7 @@ func (c *Client) StartPool(
 	}
 
 	poolCfg := DefaultSessionPoolConfig()
+	poolCfg.TCPStandby = c.cfg.SessionPool.TCPStandby
 
 	if c.cfg.SessionPool.MinSessions > 0 {
 		poolCfg.MinWarmSessions = c.cfg.SessionPool.MinSessions
@@ -1445,6 +1407,8 @@ func (c *Client) dialSessionSync(
 	}
 	if singleFlight {
 		first.V2 = local
+	} else {
+		first.MaxVersion = legacySettingsVersion
 	}
 
 	settingsFrame, err := NewClientSettingsFrame(first)
@@ -1490,12 +1454,17 @@ func (c *Client) dialSessionSync(
 		)
 	}
 
+	if serverSettings.UDPClose && first.MaxVersion < udpCloseVersion {
+		_ = conn.Close()
+		stop()
+		return nil, false, fmt.Errorf("%w: unsolicited UDP_CLOSE", ErrInvalidServerSettings)
+	}
 	if !singleFlight {
 		// Legacy two-step: the server's reply carried its V2
 		// parameters; confirm ours in a second Settings before
 		// the session starts.
 		if serverSettings.V2 != nil {
-			ack, err := NewClientSettingsFrame(ClientSettings{ClientName: "lantls-client", MaxVersion: CurrentProtocolVersion, V2: local})
+			ack, err := NewClientSettingsFrame(ClientSettings{ClientName: "lantls-client", MaxVersion: first.MaxVersion, V2: local})
 			if err != nil {
 				_ = conn.Close()
 				stop()
@@ -1546,9 +1515,12 @@ func (c *Client) dialSessionSync(
 		)
 	}
 
+	if serverSettings.UDPClose {
+		sess.udpCloseRole.Store(uint32(udpRoleClient))
+	}
 	c.recordNegotiation(serverSettings)
 
-	attachSessionControllers(sess)
+	attachSessionControllers(sess, 0)
 	sess.launch()
 
 	return sess, false, nil
@@ -1628,12 +1600,15 @@ func (c *Client) dialSessionOptimistic(
 		)
 	}
 
+	// Never inherit UDP_CLOSE from the cache. This transport must
+	// independently confirm the offer before the first UDP allocation.
+	sess.udpCloseOffered = true
 	sess.settingsConfirm = make(chan struct{})
 	sess.onServerSettings = func(settings ServerSettings) {
 		c.recordNegotiation(settings)
 	}
 
-	attachSessionControllers(sess)
+	attachSessionControllers(sess, 0)
 	sess.launch()
 
 	go c.watchOptimisticSession(sess)

@@ -232,35 +232,47 @@ func (s *Session) applyServerSettings(frame *protocol.Frame) error {
 		return err
 	}
 
+	// The reader applies at most one authoritative correction. A later
+	// SETTINGS frame must not switch capabilities on an active session.
+	if stopped(s.settingsConfirm) || (settings.UDPClose && !s.udpCloseOffered) {
+		return ErrInvalidServerSettings
+	}
 	s.mu.Lock()
+	if settings.UDPClose {
+		s.udpCloseRole.Store(uint32(udpRoleClient))
+	}
 	s.maxStreams = int(settings.MaxStreams)
 	s.reuseLimit = int(settings.ReuseLimit)
+	// Publish the new stream window before releasing the admission lock.
+	// A concurrent newStream must either be in the snapshot below or
+	// start with the corrected window. Never hold settingsMu over f.mu.
+	var old *V2Settings
+	if settings.V2 != nil {
+		s.settingsMu.Lock()
+		old = s.options.peer
+		s.options.peer = settings.V2
+		s.settingsMu.Unlock()
+	}
+	s.notifyPoolLocked()
 	streams := make([]*Stream, 0, len(s.streams))
 	for _, st := range s.streams {
 		streams = append(streams, st)
 	}
 	s.mu.Unlock()
 
-	if settings.V2 != nil {
-		s.settingsMu.Lock()
-		old := s.options.peer
-		s.options.peer = settings.V2
-		s.settingsMu.Unlock()
-
+	if old != nil && s.flow.enabled {
 		f := s.flow
-		if old != nil && f.enabled {
-			dStream := settings.V2.StreamWindow - old.StreamWindow
-			dSession := settings.V2.SessionWindow - old.SessionWindow
+		dStream := settings.V2.StreamWindow - old.StreamWindow
+		dSession := settings.V2.SessionWindow - old.SessionWindow
 
-			f.mu.Lock()
-			f.sendWindow = settings.V2.SessionWindow
-			f.sendLeft = min(max(f.sendLeft+dSession, 0), f.sendWindow)
-			for _, st := range streams {
-				st.sendLeft = min(max(st.sendLeft+dStream, 0), settings.V2.StreamWindow)
-			}
-			f.signalLocked()
-			f.mu.Unlock()
+		f.mu.Lock()
+		f.sendWindow = settings.V2.SessionWindow
+		f.sendLeft = min(max(f.sendLeft+dSession, 0), f.sendWindow)
+		for _, st := range streams {
+			st.sendLeft = min(max(st.sendLeft+dStream, 0), settings.V2.StreamWindow)
 		}
+		f.signalLocked()
+		f.mu.Unlock()
 	}
 
 	if s.onServerSettings != nil {
