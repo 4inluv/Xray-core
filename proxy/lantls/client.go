@@ -28,6 +28,13 @@ import (
 	ltransport "github.com/xtls/xray-core/proxy/lantls/internal/transport"
 )
 
+// udpManagerWarmupTimeout bounds the on-demand pool warmup
+// triggered when the first UDP flow finds a cold pool. Warmup
+// dials up to the configured minimum session count; the bound
+// only caps how long the first UDP flow waits for that, and a
+// partial warmup is still useful.
+const udpManagerWarmupTimeout = 10 * time.Second
+
 // Client is the lantls outbound handler. It owns one lantls
 // client (session pool) built from the outbound configuration;
 // every Process call opens streams or UDP associations on that
@@ -346,7 +353,25 @@ func (c *Client) udpMgr(pool *lsession.SessionPool) (*lsession.UDPManager, error
 
 	sess, err := pool.SelectSession()
 	if err != nil {
-		return nil, err
+		// SelectSession is a non-reserving snapshot: it never
+		// dials. With prewarm disabled the pool starts empty,
+		// so a UDP-first client would fail here with
+		// ErrPoolNoSession and drop every datagram until
+		// unrelated TCP traffic happened to create a session.
+		// Warm the pool on demand through the same creation
+		// path TCP acquire uses, bounded so an unreachable
+		// server cannot stall the first-packet path for long;
+		// a partial warmup still leaves usable sessions
+		// behind, so retry the selection either way and
+		// surface its result.
+		warmCtx, cancel := context.WithTimeout(c.ctx, udpManagerWarmupTimeout)
+		_ = pool.Warmup(warmCtx)
+		cancel()
+
+		sess, err = pool.SelectSession()
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	manager, err := lsession.NewUDPClientManager(sess, 60*time.Second)
