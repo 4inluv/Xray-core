@@ -52,6 +52,7 @@ func DialTLS(
 	dialer := &net.Dialer{
 		Timeout:   timeout,
 		KeepAlive: 60 * time.Second,
+		Control:   dialControl,
 	}
 
 	tlsDialer := &tls.Dialer{
@@ -150,6 +151,8 @@ func DialTLSWithDialFunc(
 	if err != nil {
 		return nil, fmt.Errorf("establish TCP connection: %w", err)
 	}
+
+	pinReceiveBuffer(rawConn)
 
 	conn := tls.Client(rawConn, cfg)
 

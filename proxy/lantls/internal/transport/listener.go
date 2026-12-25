@@ -63,6 +63,8 @@ func NewTLSListener(
 		)
 	}
 
+	pinListenerBuffer(listener)
+
 	return &TLSListener{
 		listener:         listener,
 		config:           cloned,
@@ -108,6 +110,8 @@ func (l *TLSListener) Accept() (net.Conn, error) {
 		_ = rawConn.Close()
 		return nil, ErrListenerClosed
 	}
+
+	pinReceiveBuffer(rawConn)
 
 	// The stored config is shared across connections on purpose:
 	// Go generates auto session-ticket keys lazily on the config

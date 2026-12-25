@@ -298,6 +298,7 @@ func (d *ClientDialer) dialUTLS(
 		netDialer := &net.Dialer{
 			Timeout:   timeout,
 			KeepAlive: 60 * time.Second,
+			Control:   dialControl,
 		}
 
 		rawConn, err = netDialer.DialContext(dialCtx, "tcp", address)
@@ -306,6 +307,8 @@ func (d *ClientDialer) dialUTLS(
 	if err != nil {
 		return nil, fmt.Errorf("establish TCP connection: %w", err)
 	}
+
+	pinReceiveBuffer(rawConn)
 
 	ucfg := &utls.Config{
 		ServerName:         cfg.ServerName,
