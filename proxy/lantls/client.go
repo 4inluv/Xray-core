@@ -105,7 +105,7 @@ func NewClient(ctx context.Context, config *ClientConfig) (*Client, error) {
 			ID: int(config.DeviceId),
 		},
 		SessionPool: lconfig.SessionPoolConfig{
-			MinSessions:          2,
+			MinSessions:          4,
 			MaxSessions:          4,
 			MaxStreamsPerSession: 64,
 			Prewarm:              false,

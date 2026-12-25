@@ -24,7 +24,13 @@ type fairQueue struct {
 	controlCount int
 	controlLimit int
 	queuedBytes  int64
+	udpBypass    int
 }
+
+// maxUDPBypass bounds how many datagram frames may jump ahead of queued
+// bulk data frames in a row, so a datagram flood cannot starve bulk
+// streams outright.
+const maxUDPBypass = 8
 
 func newFairQueue(maxStreams int) *fairQueue {
 	return &fairQueue{space: make(chan struct{}), wake: make(chan struct{}, 1), queues: make(map[uint32][]*protocol.Frame),
@@ -145,12 +151,37 @@ func (q *fairQueue) pop() (*protocol.Frame, <-chan struct{}) {
 	if len(q.ready) == 0 {
 		return nil, q.wake
 	}
-	id := q.ready[0]
+	// Datagrams are latency-sensitive and tiny next to bulk frames.
+	// Serve a queued datagram ahead of bulk data so it does not wait
+	// behind a full round of stream frames while a stalled connection
+	// drains. An association's frames all share one stream ID and are
+	// only scanned at that queue's head, so per-association order is
+	// preserved. The bypass is bounded by maxUDPBypass.
+	if q.udpBypass < maxUDPBypass {
+		for _, id := range q.ready {
+			if frames := q.queues[id]; len(frames) > 0 && frames[0].Command == protocol.CmdUDP {
+				q.udpBypass++
+				return q.popReadyLocked(id), q.wake
+			}
+		}
+	}
+	q.udpBypass = 0
+	return q.popReadyLocked(q.ready[0]), q.wake
+}
+
+// popReadyLocked removes and returns the head frame of stream id's
+// queue. Caller holds q.mu and has verified the queue is non-empty.
+func (q *fairQueue) popReadyLocked(id uint32) *protocol.Frame {
+	for i, readyID := range q.ready {
+		if readyID == id {
+			q.ready = append(q.ready[:i], q.ready[i+1:]...)
+			break
+		}
+	}
 	frames := q.queues[id]
 	f := frames[0]
 	frames[0] = nil
 	frames = frames[1:]
-	q.ready = q.ready[1:]
 	if len(frames) == 0 {
 		delete(q.queues, id)
 	} else {
@@ -164,7 +195,7 @@ func (q *fairQueue) pop() (*protocol.Frame, <-chan struct{}) {
 		q.controlCount--
 	}
 	q.notifySpaceLocked()
-	return f, q.wake
+	return f
 }
 
 func (q *fairQueue) bytes() int64 {

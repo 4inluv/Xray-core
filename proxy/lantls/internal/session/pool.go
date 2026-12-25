@@ -534,18 +534,30 @@ func (p *SessionPool) selectSlotLocked(udp bool) *sessionEntry {
 
 const streamWeight = 256 << 10
 
+// writeStallThreshold marks a session as congested when it holds
+// queued frames but its writer has not completed a flush for this
+// long: the transport is in loss recovery (retransmit/RTO), so new
+// streams placed here would queue behind the stall.
+const writeStallThreshold = 300 * time.Millisecond
+
 // Treat one stream's scheduling weight or half a small send window as
 // pressure. The byte queue also includes UDP, which consumes no v2 credit.
 // No flow or queue lock is held while acquiring Session.mu.
 func (s *Session) tcpPressure() (debt int64, busy bool) {
 	queued := s.queue.bytes()
+	if queued > 0 {
+		if last := s.lastFlushOK.Load(); last > 0 &&
+			time.Since(time.Unix(0, last)) > writeStallThreshold {
+			busy = true
+		}
+	}
 	f := s.flow
 	if !f.enabled {
-		return queued, queued >= streamWeight
+		return queued, busy || queued >= streamWeight
 	}
 	f.mu.Lock()
 	debt = int64(f.sendWindow - f.sendLeft)
-	busy = f.sendLeft <= f.sendWindow/2
+	busy = busy || f.sendLeft <= f.sendWindow/2
 	f.mu.Unlock()
 	debt = max(debt, queued)
 	return debt, busy || debt >= streamWeight

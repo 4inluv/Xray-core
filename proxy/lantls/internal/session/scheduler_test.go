@@ -89,3 +89,115 @@ func TestFairQueueBulkAndInteractiveUnderSaturation(t *testing.T) {
 		t.Fatal("queued payload retained after release")
 	}
 }
+
+// A datagram queued behind bulk frames is served before the next bulk
+// quantum: it must not wait for a full round of stream frames while a
+// stalled connection drains.
+func TestFairQueueUDPBypassesBulkBacklog(t *testing.T) {
+	q := newFairQueue(8)
+	ctx := context.Background()
+	done := make(chan struct{})
+	for i := 0; i < 2; i++ {
+		f, err := protocol.NewPSH(1, make([]byte, 32768))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := q.enqueue(ctx, done, nil, f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	u, err := protocol.NewUDP(7, []byte{0x01, 0x02})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := q.enqueue(ctx, done, nil, u); err != nil {
+		t.Fatal(err)
+	}
+	f, _ := q.pop()
+	if f == nil || f.Command != protocol.CmdUDP || f.StreamID != 7 {
+		t.Fatalf("expected UDP frame first, got %v", f)
+	}
+	// Bulk frames follow in order afterwards.
+	for i := 0; i < 2; i++ {
+		f, _ := q.pop()
+		if f == nil || f.Command != protocol.CmdPSH || f.StreamID != 1 {
+			t.Fatalf("expected bulk frame %d, got %v", i, f)
+		}
+	}
+}
+
+// The bypass is bounded: under a continuous datagram flood a bulk
+// frame is served at least once per maxUDPBypass datagrams.
+func TestFairQueueUDPBypassIsBounded(t *testing.T) {
+	q := newFairQueue(64)
+	ctx := context.Background()
+	done := make(chan struct{})
+	bulk, err := protocol.NewPSH(1, make([]byte, 32768))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := q.enqueue(ctx, done, nil, bulk); err != nil {
+		t.Fatal(err)
+	}
+	// One datagram per association: a stream queue holds at most two
+	// data frames, so a single-stream flood cannot even be enqueued.
+	for i := 0; i < maxUDPBypass+4; i++ {
+		u, err := protocol.NewUDP(uint32(7+i), []byte{byte(i)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := q.enqueue(ctx, done, nil, u); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seenBulk := false
+	for i := 0; i < maxUDPBypass+1; i++ {
+		f, _ := q.pop()
+		if f == nil {
+			t.Fatal("queue drained early")
+		}
+		if f.Command == protocol.CmdPSH {
+			seenBulk = true
+		}
+	}
+	if !seenBulk {
+		t.Fatal("bulk frame starved by datagram bypass")
+	}
+}
+
+// Datagrams from one association keep their relative order even
+// though they bypass other streams.
+func TestFairQueueUDPOrderPreservedWithinAssociation(t *testing.T) {
+	q := newFairQueue(8)
+	ctx := context.Background()
+	done := make(chan struct{})
+	bulk, err := protocol.NewPSH(1, make([]byte, 1024))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := q.enqueue(ctx, done, nil, bulk); err != nil {
+		t.Fatal(err)
+	}
+	enqueue := func(i int) {
+		u, err := protocol.NewUDP(7, []byte{byte(i + 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := q.enqueue(ctx, done, nil, u); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A stream queue holds at most two data frames: interleave the
+	// third datagram after the first one pops.
+	enqueue(0)
+	enqueue(1)
+	for i := 0; i < 3; i++ {
+		f, _ := q.pop()
+		if f == nil || f.Command != protocol.CmdUDP || len(f.Payload) != 1 || f.Payload[0] != byte(i+1) {
+			t.Fatalf("datagram %d out of order: %v", i, f)
+		}
+		if i == 0 {
+			enqueue(2)
+		}
+	}
+}

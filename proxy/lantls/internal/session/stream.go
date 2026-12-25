@@ -133,6 +133,11 @@ type Session struct {
 
 	lastActivity     atomic.Int64
 	lastRealActivity atomic.Int64
+	// lastFlushOK is the last time the writer pushed bytes to the
+	// transport successfully. Pool placement reads it to spot a
+	// session stalled on loss recovery even before its flow-control
+	// debt grows.
+	lastFlushOK atomic.Int64
 
 	closeOnce sync.Once
 	closeErr  error
@@ -503,6 +508,7 @@ func (s *Session) writeLoop() {
 			s.fail(fmt.Errorf("flush session frames: %w", err))
 			return false
 		}
+		s.lastFlushOK.Store(time.Now().UnixNano())
 		return true
 	}
 	writeWaste := func(frames []*protocol.Frame) bool {
