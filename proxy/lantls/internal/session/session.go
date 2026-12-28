@@ -587,6 +587,32 @@ func (s *Server) authenticateConnection(
 	return buffered, nil
 }
 
+// fallbackBackendTLSConfig builds the TLS config for the
+// fallback hop to the real-site backend. The config is built
+// outside the transport constructors, so it must pin the
+// production curve preferences explicitly: since Go 1.27.5 the
+// stdlib default key shares drifted (a P-384 share alongside the
+// X25519MLKEM768 hybrid), and an unpinned config would make this
+// hop's ClientHello diverge from the behaviour the peer-facing
+// side has always presented.
+func fallbackBackendTLSConfig(serverName string) *tls.Config {
+	backendTLS := &tls.Config{
+		ServerName: serverName,
+		MinVersion: tls.VersionTLS12,
+	}
+
+	transport.PinCurvePreferences(backendTLS)
+
+	if serverName == "" {
+		// The peer sent no SNI, so the loopback hop to our own
+		// site backend cannot be name-verified. The peer-facing
+		// side remains a fully verified wildcard-cert session.
+		backendTLS.InsecureSkipVerify = true
+	}
+
+	return backendTLS
+}
+
 // runFallback relays an unauthenticated connection to the real-site
 // backend (design v0.4 sections 2 and 3).
 //
@@ -627,19 +653,7 @@ func (s *Server) runFallback(
 
 	serverName := conn.ConnectionState().ServerName
 
-	backendTLS := &tls.Config{
-		ServerName: serverName,
-		MinVersion: tls.VersionTLS12,
-	}
-
-	if serverName == "" {
-		// The peer sent no SNI, so the loopback hop to our own
-		// site backend cannot be name-verified. The peer-facing
-		// side remains a fully verified wildcard-cert session.
-		backendTLS.InsecureSkipVerify = true
-	}
-
-	backend := tls.Client(rawBackend, backendTLS)
+	backend := tls.Client(rawBackend, fallbackBackendTLSConfig(serverName))
 
 	if err := backend.HandshakeContext(ctx); err != nil {
 		rawBackend.Close()

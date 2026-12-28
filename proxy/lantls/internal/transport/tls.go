@@ -251,27 +251,26 @@ func CloneTLSConfig(cfg *tls.Config) (*tls.Config, error) {
 	return clone, nil
 }
 
-// pinnedCurvePreferences is the key-share preference order the
-// standard-library TLS paths have historically used: the
-// X25519MLKEM768 hybrid first, then the classical curves. Go
-// 1.27.5 changed the stdlib default (a P-384 share alongside the
-// hybrid, X25519/P-256 demoted — GODEBUG tlsdemote256ecc), which
-// raised handshake CPU and changed the shares a stdlib client
-// sends. Pinning the list keeps stdlib key-share behaviour
-// identical across toolchain versions. Callers that set their own
-// CurvePreferences are left alone.
-var pinnedCurvePreferences = []tls.CurveID{
-	tls.X25519MLKEM768,
-	tls.X25519,
-	tls.CurveP256,
-	tls.CurveP384,
-	tls.CurveP521,
-}
-
-// pinCurvePreferences applies pinnedCurvePreferences to an
-// already-cloned config that carries no explicit preference.
-func pinCurvePreferences(cfg *tls.Config) {
+// PinCurvePreferences applies the production curve preference
+// list to a config that carries no explicit preference. The list
+// is lantlsCurvePreferences itself — the exact list the
+// production constructors (NewServerTLSConfig /
+// NewClientTLSConfig) set — so a pinned config behaves
+// identically to a constructor-built one. (An earlier draft of
+// this pin carried its own list copied from the toolchain A/B
+// probe, which included CurveP521; the production list does not,
+// and the two lists are now unified so no path can diverge.)
+//
+// The pin matters for configs built outside the constructors:
+// Go 1.27.5 changed the stdlib default key shares (a P-384 share
+// alongside the X25519MLKEM768 hybrid, X25519/P-256 demoted —
+// GODEBUG tlsdemote256ecc), which raised handshake CPU and
+// changed the shares a stdlib client sends. Pinning the list
+// keeps stdlib key-share behaviour identical across toolchain
+// versions. Callers that set their own CurvePreferences are left
+// alone.
+func PinCurvePreferences(cfg *tls.Config) {
 	if len(cfg.CurvePreferences) == 0 {
-		cfg.CurvePreferences = pinnedCurvePreferences
+		cfg.CurvePreferences = lantlsCurvePreferences()
 	}
 }
