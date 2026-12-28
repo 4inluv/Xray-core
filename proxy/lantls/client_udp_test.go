@@ -18,6 +18,7 @@ import (
 
 	lconfig "github.com/xtls/xray-core/proxy/lantls/internal/config"
 	"github.com/xtls/xray-core/proxy/lantls/internal/cryptox"
+	lprotocol "github.com/xtls/xray-core/proxy/lantls/internal/protocol"
 	lsession "github.com/xtls/xray-core/proxy/lantls/internal/session"
 	ltransport "github.com/xtls/xray-core/proxy/lantls/internal/transport"
 )
@@ -32,13 +33,15 @@ func writeUDPTestFile(t *testing.T, dir, name string, data []byte) string {
 	return path
 }
 
-// TestUDPManagerColdPool covers the UDP-first bootstrap: with
-// prewarm disabled the pool starts empty, and the first UDP
-// flow used to fail in udpMgr with ErrPoolNoSession because
-// SelectSession never dials. The manager creation must warm
-// the pool on demand and return a manager bound to a live
-// session.
-func TestUDPManagerColdPool(t *testing.T) {
+// TestUDPAssociationColdPool covers the UDP-first bootstrap:
+// with prewarm disabled the pool starts empty, and the first
+// UDP flow must still open an association — the pool's acquire
+// path dials a session on demand. (The pre-isolation client
+// failed here with ErrPoolNoSession because its cached-manager
+// path selected from a non-dialing snapshot; cf10a9c6 patched
+// that with an explicit Warmup, and the pool path provides
+// the same behaviour natively.)
+func TestUDPAssociationColdPool(t *testing.T) {
 	dir := t.TempDir()
 
 	master := make([]byte, 32)
@@ -207,22 +210,27 @@ func TestUDPManagerColdPool(t *testing.T) {
 		t.Fatalf("pool sessions = %d, want 0 (cold pool, prewarm disabled)", got)
 	}
 
-	manager, err := c.udpMgr(pool)
+	target := lprotocol.Address{Host: "127.0.0.1", Port: 53}
+	assoc, err := c.openUDPAssociation(ctx, pool, target)
 	if err != nil {
-		t.Fatalf("udp manager on cold pool: %v", err)
+		t.Fatalf("open UDP association on cold pool: %v", err)
 	}
-	if manager == nil {
-		t.Fatal("udp manager is nil")
+	if assoc == nil {
+		t.Fatal("UDP association is nil")
 	}
+	defer assoc.Close()
 	if got := pool.Count(); got == 0 {
-		t.Fatal("pool still empty after udp manager creation; no session was established on demand")
+		t.Fatal("pool still empty after opening a UDP association; no session was established on demand")
 	}
 
-	again, err := c.udpMgr(pool)
+	// A second flow to a different target opens independently
+	// through the same pool path.
+	assoc2, err := c.openUDPAssociation(ctx, pool, lprotocol.Address{Host: "127.0.0.1", Port: 5353})
 	if err != nil {
-		t.Fatalf("udp manager second call: %v", err)
+		t.Fatalf("open second UDP association: %v", err)
 	}
-	if again != manager {
-		t.Fatal("second udpMgr call returned a different manager; want the cached one")
+	if assoc2 == nil {
+		t.Fatal("second UDP association is nil")
 	}
+	defer assoc2.Close()
 }

@@ -28,12 +28,12 @@ import (
 	ltransport "github.com/xtls/xray-core/proxy/lantls/internal/transport"
 )
 
-// udpManagerWarmupTimeout bounds the on-demand pool warmup
-// triggered when the first UDP flow finds a cold pool. Warmup
-// dials up to the configured minimum session count; the bound
-// only caps how long the first UDP flow waits for that, and a
-// partial warmup is still useful.
-const udpManagerWarmupTimeout = 10 * time.Second
+// udpAssociationIdleTimeout is the idle timeout each UDP
+// association is opened with. Associations are opened per flow
+// through the session pool (see processUDP), whose UDP-aware
+// placement keeps them off sessions loaded with bulk TCP
+// traffic.
+const udpAssociationIdleTimeout = 60 * time.Second
 
 // Client is the lantls outbound handler. It owns one lantls
 // client (session pool) built from the outbound configuration;
@@ -58,17 +58,6 @@ type Client struct {
 	// is no Xray dialer yet; the pool is started lazily by
 	// Process precisely so a dialer is always available.
 	dialer atomic.Value // internet.Dialer
-
-	udpMu      sync.Mutex
-	udpManager *lsession.UDPManager
-	// udpSession is the pool session udpManager is bound to. A
-	// UDPManager multiplexes over exactly one session, and
-	// sessions age out (Session.Healthy turns false at
-	// maxLifetime or on close), so the cached manager must be
-	// rebuilt once its session is no longer healthy; caching it
-	// for the life of the Client would break all UDP traffic
-	// after the first session rotation.
-	udpSession *lsession.Session
 }
 
 // NewClient creates a new lantls outbound handler.
@@ -280,12 +269,7 @@ func (c *Client) processTCP(ctx context.Context, link *transport.Link, pool *lse
 }
 
 func (c *Client) processUDP(ctx context.Context, link *transport.Link, pool *lsession.SessionPool, target lprotocol.Address, timer *signal.ActivityTimer, timeouts policy.Timeout) error {
-	manager, err := c.udpMgr(pool)
-	if err != nil {
-		return errors.New("failed to create lantls UDP manager").Base(err)
-	}
-
-	assoc, err := manager.OpenClient(ctx, target)
+	assoc, err := c.openUDPAssociation(ctx, pool, target)
 	if err != nil {
 		return errors.New("failed to open lantls UDP association").Base(err)
 	}
@@ -333,55 +317,22 @@ func (c *Client) processUDP(ctx context.Context, link *transport.Link, pool *lse
 	return nil
 }
 
-func (c *Client) udpMgr(pool *lsession.SessionPool) (*lsession.UDPManager, error) {
-	c.udpMu.Lock()
-	defer c.udpMu.Unlock()
-
-	if c.udpManager != nil && c.udpSession != nil && c.udpSession.Healthy() {
-		return c.udpManager, nil
-	}
-
-	// The cached manager's session rotated out or closed (or
-	// there is no manager yet). Its associations are bound to
-	// that session and can no longer carry traffic, so retire
-	// the manager and bind a fresh one to a healthy session.
-	if c.udpManager != nil {
-		_ = c.udpManager.Close()
-		c.udpManager = nil
-		c.udpSession = nil
-	}
-
-	sess, err := pool.SelectSession()
-	if err != nil {
-		// SelectSession is a non-reserving snapshot: it never
-		// dials. With prewarm disabled the pool starts empty,
-		// so a UDP-first client would fail here with
-		// ErrPoolNoSession and drop every datagram until
-		// unrelated TCP traffic happened to create a session.
-		// Warm the pool on demand through the same creation
-		// path TCP acquire uses, bounded so an unreachable
-		// server cannot stall the first-packet path for long;
-		// a partial warmup still leaves usable sessions
-		// behind, so retry the selection either way and
-		// surface its result.
-		warmCtx, cancel := context.WithTimeout(c.ctx, udpManagerWarmupTimeout)
-		_ = pool.Warmup(warmCtx)
-		cancel()
-
-		sess, err = pool.SelectSession()
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	manager, err := lsession.NewUDPClientManager(sess, 60*time.Second)
-	if err != nil {
-		return nil, err
-	}
-
-	c.udpManager = manager
-	c.udpSession = sess
-	return manager, nil
+// openUDPAssociation opens one UDP association for a flow
+// through the session pool. The pool's UDP-aware placement
+// (acquireSlot with udp=true) scores sessions by stream load
+// plus unacknowledged bytes and dials a fresh session when
+// none fits, so a UDP flow no longer queues behind whatever
+// bulk TCP stream happens to share a cached manager's single
+// session — the failure mode of the previous design, which
+// bound one UDPManager to one session for its whole life.
+// On a cold pool the same acquire path creates the first
+// session on demand, so a UDP-first client still gets its
+// first datagram through (the behaviour cf10a9c6 added via an
+// explicit Warmup in the old manager path). When the pool
+// holds a single session with capacity, the association
+// shares it rather than dropping traffic.
+func (c *Client) openUDPAssociation(ctx context.Context, pool *lsession.SessionPool, target lprotocol.Address) (*lsession.UDPAssociation, error) {
+	return pool.OpenUDP(ctx, target, udpAssociationIdleTimeout)
 }
 
 func init() {
