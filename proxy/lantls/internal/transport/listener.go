@@ -56,6 +56,8 @@ func NewTLSListener(
 		)
 	}
 
+	pinCurvePreferences(cloned)
+
 	if len(cloned.Certificates) == 0 &&
 		cloned.GetCertificate == nil {
 		return nil, errors.New(

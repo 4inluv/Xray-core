@@ -45,6 +45,8 @@ func DialTLS(
 		return nil, fmt.Errorf("clone TLS configuration: %w", err)
 	}
 
+	pinCurvePreferences(cfg)
+
 	if cfg.InsecureSkipVerify {
 		return nil, errors.New("insecure TLS verification is forbidden")
 	}
@@ -139,6 +141,8 @@ func DialTLSWithDialFunc(
 	if err != nil {
 		return nil, fmt.Errorf("clone TLS configuration: %w", err)
 	}
+
+	pinCurvePreferences(cfg)
 
 	if cfg.InsecureSkipVerify {
 		return nil, errors.New("insecure TLS verification is forbidden")
