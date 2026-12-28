@@ -8,6 +8,15 @@ import (
 	"github.com/xtls/xray-core/proxy/lantls/internal/protocol"
 )
 
+// senderState is the queue-owned accounting for one stream: whether a
+// writer currently holds the stream's write gate inside WriteContext,
+// and how many of its CmdPSH frames are still queued. A stream counts
+// as an active sender while either is non-zero.
+type senderState struct {
+	writing   bool
+	queuedPSH int
+}
+
 // fairQueue bounds queued data frames globally and per stream. Non-data
 // frames retain per-stream FIFO ordering (SYN, SYNACK, FIN, RST). Credit
 // updates have a separate coalescing lane so readers never block on writers.
@@ -20,6 +29,7 @@ type fairQueue struct {
 	queues       map[uint32][]*protocol.Frame
 	ready        []uint32
 	updates      map[uint32]uint32
+	senders      map[uint32]senderState
 	dataCount    int
 	controlCount int
 	controlLimit int
@@ -34,7 +44,57 @@ const maxUDPBypass = 8
 
 func newFairQueue(maxStreams int) *fairQueue {
 	return &fairQueue{space: make(chan struct{}), wake: make(chan struct{}, 1), queues: make(map[uint32][]*protocol.Frame),
-		updates: make(map[uint32]uint32), controlLimit: 4*maxStreams + defaultWriteQueueSize}
+		updates: make(map[uint32]uint32), senders: make(map[uint32]senderState), controlLimit: 4*maxStreams + defaultWriteQueueSize}
+}
+
+// dropSenderLocked removes id's entry once it no longer counts as an
+// active sender. Caller holds q.mu.
+func (q *fairQueue) dropSenderLocked(id uint32) {
+	if st, ok := q.senders[id]; ok && !st.writing && st.queuedPSH == 0 {
+		delete(q.senders, id)
+	}
+}
+
+// beginWrite marks id as writing. It is called from WriteContext after
+// the per-stream write gate has been acquired, so writers on the same
+// stream are serialized and cannot clear each other's mark.
+func (q *fairQueue) beginWrite(id uint32) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.closed || q.senders == nil {
+		return
+	}
+	st := q.senders[id]
+	st.writing = true
+	q.senders[id] = st
+}
+
+// endWrite clears id's writing mark. It must run before the write gate
+// is released. After release() it is a no-op: the map is gone and the
+// mark must not be resurrected.
+func (q *fairQueue) endWrite(id uint32) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.closed || q.senders == nil {
+		return
+	}
+	st, ok := q.senders[id]
+	if !ok {
+		return
+	}
+	st.writing = false
+	q.senders[id] = st
+	q.dropSenderLocked(id)
+}
+
+// activeSenders returns the number of distinct streams currently
+// counted as sending: holding the write gate inside WriteContext, or
+// holding at least one queued CmdPSH frame. It is a plain map length
+// read under the queue mutex, independent of how many streams are open.
+func (q *fairQueue) activeSenders() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return len(q.senders)
 }
 
 func (q *fairQueue) notifyWriterLocked() {
@@ -105,6 +165,14 @@ func (q *fairQueue) enqueue(ctx context.Context, sessionDone, streamDone <-chan 
 				q.queuedBytes += int64(len(f.Payload))
 			} else {
 				q.controlCount++
+			}
+			if f.Command == protocol.CmdPSH {
+				// Only PSH counts toward sender accounting. CmdUDP is
+				// also a data frame for queue limits, but a datagram
+				// sender must never shrink TCP frame sizing.
+				st := q.senders[f.StreamID]
+				st.queuedPSH++
+				q.senders[f.StreamID] = st
 			}
 			q.notifyWriterLocked()
 			q.mu.Unlock()
@@ -194,6 +262,13 @@ func (q *fairQueue) popReadyLocked(id uint32) *protocol.Frame {
 	} else {
 		q.controlCount--
 	}
+	if f.Command == protocol.CmdPSH {
+		if st, ok := q.senders[f.StreamID]; ok {
+			st.queuedPSH--
+			q.senders[f.StreamID] = st
+			q.dropSenderLocked(f.StreamID)
+		}
+	}
 	q.notifySpaceLocked()
 	return f
 }
@@ -212,6 +287,7 @@ func (q *fairQueue) release() {
 	q.queues = nil
 	q.ready = nil
 	q.updates = nil
+	q.senders = nil
 	q.queuedBytes = 0
 	q.dataCount = 0
 	q.controlCount = 0

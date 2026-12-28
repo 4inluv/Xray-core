@@ -196,15 +196,48 @@ func (s *Session) RelayBufferSize() int {
 	return s.options.relayBuffer
 }
 
+// activeSenders counts distinct streams that are sending now. The
+// accounting is owned by the write queue: a stream counts while a
+// writer holds its write gate inside WriteContext, or while at least
+// one of its CmdPSH frames is still queued. Idle open streams do not
+// count, and neither do queued UDP datagrams or control frames. The
+// read is the length of the queue's sender map, so its cost does not
+// grow with the number of open streams. A stream removed from
+// s.streams keeps counting until its queued PSH frames drain, because
+// the entry lives in the queue, not in the stream table.
+func (s *Session) activeSenders() int {
+	return s.queue.activeSenders()
+}
+
 func (s *Session) dataFrameLimit() int {
-	// Single active stream may use the enlarged frame. During multiplexing
-	// cap each write quantum to the smaller configured size. One already
-	// queued/in-flight frame may finish at its original size.
+	// A single active sender may use the enlarged frame. While several
+	// streams send at once, cap each write quantum to the smaller
+	// configured size.
+	//
+	// The guarantee is deliberately weaker than a strict invariant:
+	// the limit is chosen from the contention observed at sizing time.
+	// A frame sized before contention appeared may still be sent at
+	// the single-stream size, and contention appearing mid-write only
+	// shrinks later frames of that write. That was already the shape
+	// of the pre-existing behavior (one queued/in-flight frame may
+	// finish at its original size); counting active senders instead
+	// of open streams does not change it.
+	//
+	// The counting is also deliberately conservative: a writer blocked
+	// on stream or session credit still counts as an active sender
+	// for as long as it sits inside WriteContext, so a stalled writer
+	// can keep the whole session at the multi-stream quantum. That is
+	// accepted: the blocked writer will send the moment credit lands,
+	// and understating contention would be worse than overstating it.
+	//
+	// dataFrameLimit is only called from WriteContext, after the
+	// caller has acquired its stream's write gate and registered
+	// itself with the queue, so the caller is already included in
+	// activeSenders and needs no special case here.
 	n := s.options.dataFrame
 	if s.flow.enabled {
-		switch s.Load() {
-		case 0: // baseline
-		case 1:
+		switch s.activeSenders() {
+		case 0, 1:
 			n = s.options.singleFrame
 		default:
 			n = s.options.multiFrame

@@ -43,6 +43,116 @@ func TestFairQueueRoundRobinKeepsStreamOrder(t *testing.T) {
 	}
 }
 
+func TestFairQueueActiveSendersPSHOnly(t *testing.T) {
+	q := newFairQueue(8)
+	ctx := context.Background()
+	done := make(chan struct{})
+	enqueue := func(f *protocol.Frame) {
+		t.Helper()
+		if err := q.enqueue(ctx, done, nil, f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	psh, err := protocol.NewPSH(1, []byte{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	enqueue(psh)
+	if got := q.activeSenders(); got != 1 {
+		t.Fatalf("active senders=%d, want 1 (queued PSH)", got)
+	}
+	// A second queued PSH on the same stream is still one sender.
+	psh2, err := protocol.NewPSH(1, []byte{2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	enqueue(psh2)
+	if got := q.activeSenders(); got != 1 {
+		t.Fatalf("active senders=%d, want 1 (no double count)", got)
+	}
+	// Control frames and UDP datagrams never count as senders.
+	fin, err := protocol.NewFIN(3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enqueue(fin)
+	udp, err := protocol.NewUDP(7, []byte{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	enqueue(udp)
+	if got := q.activeSenders(); got != 1 {
+		t.Fatalf("active senders=%d, want 1 (UDP/control must not count)", got)
+	}
+	// Popping one PSH leaves the stream counted; popping the last
+	// one drops it. (The UDP frame bypasses the PSH frames on pop,
+	// and the FIN is served in stream order, so drain fully and check
+	// the intermediate state only for the first PSH pop.)
+	for q.activeSenders() == 1 {
+		f, _ := q.pop()
+		if f == nil {
+			t.Fatal("queue drained while a PSH was still counted")
+		}
+		if f.Command == protocol.CmdPSH {
+			break
+		}
+	}
+	if got := q.activeSenders(); got != 1 {
+		t.Fatalf("active senders=%d, want 1 (one PSH remains)", got)
+	}
+	for {
+		f, _ := q.pop()
+		if f == nil {
+			break
+		}
+	}
+	if got := q.activeSenders(); got != 0 {
+		t.Fatalf("active senders=%d, want 0 after drain", got)
+	}
+}
+
+func TestFairQueueActiveSendersWriterToQueueHandoff(t *testing.T) {
+	q := newFairQueue(8)
+	ctx := context.Background()
+	done := make(chan struct{})
+	q.beginWrite(1)
+	if got := q.activeSenders(); got != 1 {
+		t.Fatalf("active senders=%d, want 1 (writing)", got)
+	}
+	psh, err := protocol.NewPSH(1, []byte{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := q.enqueue(ctx, done, nil, psh); err != nil {
+		t.Fatal(err)
+	}
+	// The writer returns while its frame is still queued: the stream
+	// must keep counting on the strength of the queued PSH alone.
+	q.endWrite(1)
+	if got := q.activeSenders(); got != 1 {
+		t.Fatalf("active senders=%d, want 1 (queued PSH after writer exit)", got)
+	}
+	if f, _ := q.pop(); f == nil || f.StreamID != 1 {
+		t.Fatalf("pop=%v, want stream 1 PSH", f)
+	}
+	if got := q.activeSenders(); got != 0 {
+		t.Fatalf("active senders=%d, want 0 after drain", got)
+	}
+}
+
+func TestFairQueueActiveSendersAfterRelease(t *testing.T) {
+	q := newFairQueue(8)
+	q.beginWrite(1)
+	q.release()
+	// A writer exiting after release must not panic or resurrect its
+	// entry, and a late beginWrite must stay a no-op.
+	q.endWrite(1)
+	q.beginWrite(2)
+	if got := q.activeSenders(); got != 0 {
+		t.Fatalf("active senders=%d, want 0 after release", got)
+	}
+}
+
 // Even when a bulk stream continuously fills its two-frame queue, a
 // newly ready interactive stream gets a quantum before the second bulk frame.
 func TestFairQueueBulkAndInteractiveUnderSaturation(t *testing.T) {

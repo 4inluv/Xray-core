@@ -1388,7 +1388,15 @@ func (st *Stream) WriteContext(ctx context.Context, p []byte) (int, error) {
 	if err := st.lockWrite(ctx); err != nil {
 		return 0, err
 	}
+	// Register as an active sender only now, serialized by the write
+	// gate: writers on the same stream take the gate in turn, so no
+	// writer can clear another's mark. The mark is cleared before the
+	// gate is released (defer order below), so the next writer on this
+	// stream registers into a clean state. The mark covers the whole
+	// call, including blocks on credit or queue capacity.
+	st.session.queue.beginWrite(st.id)
 	defer st.unlockWrite()
+	defer st.session.queue.endWrite(st.id)
 	st.mu.Lock()
 	closed, reset := st.localClosed, st.resetErr
 	st.mu.Unlock()

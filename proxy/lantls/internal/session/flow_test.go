@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"testing"
@@ -206,14 +207,330 @@ func TestWindowUpdateOverflowRejected(t *testing.T) {
 	}
 }
 
+// makeUnlaunched builds a flow-enabled session with no read/write
+// loops, so tests can drive the write queue deterministically: queued
+// frames stay queued until the test pops them.
+func makeUnlaunched(t *testing.T, streamWindow, sessionWindow int) *Session {
+	t.Helper()
+	left, right := net.Pipe()
+	t.Cleanup(func() { _ = left.Close(); _ = right.Close() })
+	v := &V2Settings{StreamWindow: streamWindow, SessionWindow: sessionWindow, MaxFrameSize: 1 << 20, PaddingMode: "prefix"}
+	opts := defaultSessionOptions(1 << 20)
+	opts.local, opts.peer = v, v
+	opts.streamBuffer, opts.sessionBuffer = streamWindow, sessionWindow
+	s, err := newConfiguredSession(left, nil, 1<<20, 1024, time.Minute, 4096, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func addStream(s *Session, id uint32) *Stream {
+	st := newStream(s, id)
+	s.mu.Lock()
+	s.streams[id] = st
+	s.mu.Unlock()
+	return st
+}
+
+func enqueuePSH(t *testing.T, s *Session, id uint32, payload ...byte) {
+	t.Helper()
+	f, err := protocol.NewPSH(id, payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.queue.enqueue(context.Background(), s.done, nil, f); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestAdaptiveFrameLimit(t *testing.T) {
 	p := makePair(t, 256<<10, 4<<20)
-	_, _ = p.open(t)
+	first, _ := p.open(t)
+	// The first stream registers as a writer, as WriteContext does
+	// after acquiring the stream's write gate.
+	p.sender.queue.beginWrite(first.id)
+	defer p.sender.queue.endWrite(first.id)
 	if got := p.sender.dataFrameLimit(); got != 64<<10 {
 		t.Fatalf("single stream frame=%d", got)
 	}
-	_, _ = p.open(t)
+	// Streams that are merely open must not drop the limit: only
+	// active senders count, however many idle streams exist.
+	second, _ := p.open(t)
+	for i := 0; i < 4; i++ {
+		_, _ = p.open(t)
+	}
+	if got := p.sender.dataFrameLimit(); got != 64<<10 {
+		t.Fatalf("idle open streams frame=%d", got)
+	}
+	// Once a second stream is actively sending, the multi limit applies.
+	p.sender.queue.beginWrite(second.id)
 	if got := p.sender.dataFrameLimit(); got != 32<<10 {
 		t.Fatalf("multi-stream frame=%d", got)
 	}
+	p.sender.queue.endWrite(second.id)
+	if got := p.sender.dataFrameLimit(); got != 64<<10 {
+		t.Fatalf("back to single frame=%d", got)
+	}
+}
+
+func TestAdaptiveFrameLimitOwnQueuedPSHNoDoubleCount(t *testing.T) {
+	s := makeUnlaunched(t, 256<<10, 4<<20)
+	addStream(s, 1)
+	s.queue.beginWrite(1)
+	enqueuePSH(t, s, 1, 1)
+	enqueuePSH(t, s, 1, 2)
+	if got := s.activeSenders(); got != 1 {
+		t.Fatalf("active senders=%d, want 1 (writing + own queued PSHs)", got)
+	}
+	if got := s.dataFrameLimit(); got != 64<<10 {
+		t.Fatalf("frame=%d, want single-stream size", got)
+	}
+	// After the writer returns, its queued PSHs keep it as the sole
+	// sender: still the single-stream size, still one sender.
+	s.queue.endWrite(1)
+	if got := s.activeSenders(); got != 1 {
+		t.Fatalf("active senders=%d, want 1 (queued PSHs)", got)
+	}
+	if got := s.dataFrameLimit(); got != 64<<10 {
+		t.Fatalf("frame=%d, want single-stream size", got)
+	}
+}
+
+func TestAdaptiveFrameLimitQueuedPSHHoldsMultiAfterWriterExits(t *testing.T) {
+	s := makeUnlaunched(t, 256<<10, 4<<20)
+	addStream(s, 1)
+	addStream(s, 3)
+	s.queue.beginWrite(1)
+	defer s.queue.endWrite(1)
+	// Second writer enqueues a PSH and returns before it drains.
+	s.queue.beginWrite(3)
+	enqueuePSH(t, s, 3, 1)
+	s.queue.endWrite(3)
+	if got := s.activeSenders(); got != 2 {
+		t.Fatalf("active senders=%d, want 2 (writer + queued PSH)", got)
+	}
+	if got := s.dataFrameLimit(); got != 32<<10 {
+		t.Fatalf("frame=%d, want multi-stream size until drain", got)
+	}
+	if f, _ := s.queue.pop(); f == nil || f.StreamID != 3 {
+		t.Fatalf("pop=%v, want stream 3 PSH", f)
+	}
+	if got := s.activeSenders(); got != 1 {
+		t.Fatalf("active senders=%d, want 1 after drain", got)
+	}
+	if got := s.dataFrameLimit(); got != 64<<10 {
+		t.Fatalf("frame=%d, want single-stream size after drain", got)
+	}
+}
+
+func TestAdaptiveFrameLimitRetiredStreamCountsUntilDrained(t *testing.T) {
+	s := makeUnlaunched(t, 256<<10, 4<<20)
+	addStream(s, 1)
+	addStream(s, 5)
+	s.queue.beginWrite(1)
+	defer s.queue.endWrite(1)
+	enqueuePSH(t, s, 5, 1)
+	// Retire stream 5 while its PSH is still queued: the accounting
+	// lives in the queue, so it keeps counting until the frame drains.
+	s.removeStream(5)
+	if got := s.activeSenders(); got != 2 {
+		t.Fatalf("active senders=%d, want 2 (retired stream still queued)", got)
+	}
+	if got := s.dataFrameLimit(); got != 32<<10 {
+		t.Fatalf("frame=%d, want multi-stream size", got)
+	}
+	if f, _ := s.queue.pop(); f == nil || f.StreamID != 5 {
+		t.Fatalf("pop=%v, want stream 5 PSH", f)
+	}
+	if got := s.activeSenders(); got != 1 {
+		t.Fatalf("active senders=%d, want 1 after retired frame drains", got)
+	}
+}
+
+func TestAdaptiveFrameLimitIgnoresUDPAndControl(t *testing.T) {
+	s := makeUnlaunched(t, 256<<10, 4<<20)
+	addStream(s, 1)
+	s.queue.beginWrite(1)
+	defer s.queue.endWrite(1)
+	udp, err := protocol.NewUDP(7, []byte{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.queue.enqueue(context.Background(), s.done, nil, udp); err != nil {
+		t.Fatal(err)
+	}
+	fin, err := protocol.NewFIN(3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.queue.enqueue(context.Background(), s.done, nil, fin); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.activeSenders(); got != 1 {
+		t.Fatalf("active senders=%d, want 1 (UDP/control do not count)", got)
+	}
+	if got := s.dataFrameLimit(); got != 64<<10 {
+		t.Fatalf("frame=%d, want single-stream size", got)
+	}
+}
+
+// Two writers on the SAME stream are serialized by the write gate:
+// the second cannot register until the first has cleared its mark and
+// released the gate, so the stream counts as exactly one sender
+// throughout the handoff, and the first writer's exit cannot clear
+// the second writer's mark.
+func TestSameStreamGateHandoffKeepsSenderCount(t *testing.T) {
+	s := makeUnlaunched(t, 256<<10, 4<<20)
+	st := addStream(s, 1)
+
+	// runWriter emulates WriteContext's critical section exactly:
+	// gate first, register, work, clear mark, release gate.
+	runWriter := func(entered chan<- struct{}, release <-chan struct{}, done chan<- struct{}) {
+		defer close(done)
+		if err := st.lockWrite(context.Background()); err != nil {
+			t.Error(err)
+			return
+		}
+		s.queue.beginWrite(st.id)
+		close(entered)
+		<-release
+		s.queue.endWrite(st.id)
+		st.unlockWrite()
+	}
+
+	enteredA, releaseA, doneA := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	go runWriter(enteredA, releaseA, doneA)
+	<-enteredA
+	if got := s.activeSenders(); got != 1 {
+		t.Fatalf("active senders=%d, want 1 while first writer holds gate", got)
+	}
+
+	enteredB, releaseB, doneB := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	go runWriter(enteredB, releaseB, doneB)
+	// B is blocked on the gate by construction; A still counts alone.
+	if got := s.activeSenders(); got != 1 {
+		t.Fatalf("active senders=%d, want 1 while second writer waits", got)
+	}
+	close(releaseA)
+	<-doneA
+	<-enteredB
+	// After the handoff the count is still exactly one: A's exit did
+	// not clear B's freshly registered mark, and the two writers on
+	// one stream never double-count.
+	if got := s.activeSenders(); got != 1 {
+		t.Fatalf("active senders=%d, want 1 after gate handoff", got)
+	}
+	if got := s.dataFrameLimit(); got != 64<<10 {
+		t.Fatalf("frame=%d, want single-stream size for one stream", got)
+	}
+	close(releaseB)
+	<-doneB
+	if got := s.activeSenders(); got != 0 {
+		t.Fatalf("active senders=%d, want 0 after both writers return", got)
+	}
+}
+
+// Real concurrent WriteContext calls on one stream (the race-detector
+// companion to the gate-handoff test): both complete, the payload
+// arrives intact, and no sender accounting leaks afterwards.
+func TestConcurrentWritesSameStream(t *testing.T) {
+	p := makePair(t, 256<<10, 4<<20)
+	out, in := p.open(t)
+	const each = 32 << 10
+	errs := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			_, err := out.WriteContext(context.Background(), bytes.Repeat([]byte{0x7a}, each))
+			errs <- err
+		}()
+	}
+	readBytes(t, in, 2*each)
+	for i := 0; i < 2; i++ {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := p.sender.activeSenders(); got != 0 {
+		t.Fatalf("active senders=%d, want 0 after writes complete", got)
+	}
+}
+
+func TestDataFrameLimitFlowDisabledAndClamps(t *testing.T) {
+	// Flow disabled: the baseline size applies regardless of sender
+	// count — a single writer does not get the enlarged frame.
+	left, right := net.Pipe()
+	t.Cleanup(func() { _ = left.Close(); _ = right.Close() })
+	disabled, err := newConfiguredSession(left, nil, 1<<20, 16, time.Minute, 64, defaultSessionOptions(1<<20))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if disabled.flow.enabled {
+		t.Fatal("session unexpectedly flow-enabled")
+	}
+	disabled.queue.beginWrite(1)
+	if got := disabled.dataFrameLimit(); got != 32<<10 {
+		t.Fatalf("disabled single frame=%d, want baseline 32KiB", got)
+	}
+	disabled.queue.beginWrite(3)
+	if got := disabled.dataFrameLimit(); got != 32<<10 {
+		t.Fatalf("disabled multi frame=%d, want baseline 32KiB", got)
+	}
+	disabled.queue.endWrite(1)
+	disabled.queue.endWrite(3)
+
+	// Session max-frame clamp still applies with flow disabled.
+	left2, right2 := net.Pipe()
+	t.Cleanup(func() { _ = left2.Close(); _ = right2.Close() })
+	clamped, err := newConfiguredSession(left2, nil, 16<<10, 16, time.Minute, 64, defaultSessionOptions(16<<10))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := clamped.dataFrameLimit(); got != 16<<10 {
+		t.Fatalf("clamped frame=%d, want 16KiB", got)
+	}
+
+	// Peer max-frame clamp still applies with flow enabled: the
+	// single-stream size is cut to the peer's advertised ceiling.
+	s := makeUnlaunched(t, 256<<10, 4<<20)
+	s.options.peer.MaxFrameSize = 48 << 10
+	addStream(s, 1)
+	s.queue.beginWrite(1)
+	defer s.queue.endWrite(1)
+	if got := s.dataFrameLimit(); got != 48<<10 {
+		t.Fatalf("peer-clamped frame=%d, want 48KiB", got)
+	}
+}
+
+func BenchmarkDataFrameLimitIdleStreams(b *testing.B) {
+	for _, idle := range []int{0, 100, 1000} {
+		b.Run(fmt.Sprintf("idle=%d", idle), func(b *testing.B) {
+			left, right := net.Pipe()
+			defer func() { _ = left.Close(); _ = right.Close() }()
+			v := &V2Settings{StreamWindow: 256 << 10, SessionWindow: 4 << 20, MaxFrameSize: 1 << 20, PaddingMode: "prefix"}
+			opts := defaultSessionOptions(1 << 20)
+			opts.local, opts.peer = v, v
+			s, err := newConfiguredSession(left, nil, 1<<20, idle+16, time.Minute, idle+64, opts)
+			if err != nil {
+				b.Fatal(err)
+			}
+			for i := 0; i < idle; i++ {
+				addStreamBench(s, uint32(i+2))
+			}
+			addStreamBench(s, 1)
+			s.queue.beginWrite(1)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				_ = s.dataFrameLimit()
+			}
+		})
+	}
+}
+
+func addStreamBench(s *Session, id uint32) {
+	st := newStream(s, id)
+	s.mu.Lock()
+	s.streams[id] = st
+	s.mu.Unlock()
 }
