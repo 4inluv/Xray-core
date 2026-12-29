@@ -333,17 +333,18 @@ type Session struct {
 	// turns out not to advertise V2 parameters at all.
 	provisionalSettings bool
 
-	// forwardGrace bounds how long an established stream's
-	// handler context may outlive its session (see
-	// newStreamHandlerContext): when the session ends, the
-	// relay of a stream whose forwarding reached its normal
-	// end keeps the grace to finish its final writes to the
-	// destination, on a lifecycle independent of the session
-	// teardown, before the context is cancelled and the
-	// relay is reaped. It is a field so tests can shrink it;
-	// production construction installs sessionDrainGrace,
-	// the same bound the drain semantics give a retiring
-	// session's streams to finish.
+	// forwardGrace is the backstop bound on how long a
+	// preserved stream's handler context may outlive its
+	// session (see newStreamHandlerContext): when the
+	// session ends, a preserved stream's relay finishes its
+	// final writes to the destination on a lifecycle
+	// independent of the session teardown, and its
+	// completion retires the context at once — the grace
+	// only cancels and reaps a relay that never finishes
+	// (rework round 5, NEW-P1-5). It is a field so tests can
+	// shrink it; production construction installs
+	// sessionDrainGrace, the same bound the drain semantics
+	// give a retiring session's streams to finish.
 	forwardGrace time.Duration
 
 	// Async open admission state, protected by mu: the number
@@ -457,6 +458,16 @@ type Stream struct {
 	pendingCancel context.CancelFunc
 	pendingStop   func() bool
 	openTimer     *time.Timer
+	// preserveCancel is the completion hook for a stream
+	// whose forwarding was preserved past its session's end
+	// (see Session.newStreamHandlerContext): armed by the
+	// handler-context bridge at the session's end, it
+	// releases the handler context the moment the stream
+	// reaches its terminal state, so forwarding completion —
+	// not the forward-grace timer — retires the context
+	// (rework round 5, NEW-P1-5). Guarded by mu, consumed by
+	// abort.
+	preserveCancel context.CancelFunc
 	// pendingBuffered is this stream's contribution to the
 	// session's async-pending-buffered gauge: early-data bytes
 	// delivered while the stream's establishment was still
@@ -1856,14 +1867,18 @@ func (s *Session) handleIncomingSYN(
 // covered stream-table removal; session teardown still
 // truncated, 30/30 in the gate review). Instead the bridge
 // below is the context's only cancellation conduit, and it
-// splits the session end by establishment state: a stream
-// still being established is cancelled with the session, as
-// before; an established stream's forwarding completion
-// lives on a lifecycle independent of the session teardown —
-// the bridge gives it forwardGrace to finish (its
-// completion closes the stream, which fires the stream-done
-// hook and retires the context at once), and only a relay
-// still parked after the grace is cancelled and reaped.
+// splits the session end by the preservation predicate (see
+// teardownPreservesForwarding): a stream still being
+// established is cancelled with the session — immediately,
+// on every teardown shape (rework round 5, NEW-P1-3) — and
+// so is an established stream whose clean chain cannot be
+// proved (NEW-P1-4). A preserved stream's forwarding
+// completion lives on a lifecycle independent of the
+// session teardown: its completion closes the stream, which
+// retires the context at once through the bridge's watcher
+// — the forwardGrace timer is only the backstop that
+// cancels and reaps a relay still parked after the grace
+// (NEW-P1-5).
 func (s *Session) newStreamHandlerContext(stream *Stream) context.Context {
 	var cancel context.CancelFunc
 	// Deliberately NOT derived from the session context:
@@ -1883,12 +1898,16 @@ func (s *Session) newStreamHandlerContext(stream *Stream) context.Context {
 	// bridge once the stream resolves, so a confirmed
 	// stream's relay — which derives its lifetime from
 	// handlerCtx — is never cancelled by it afterwards. The
-	// session-done case is the backstop that retires the
-	// bridge when the session ends: it cancels a stream
-	// still being established immediately, but gives an
-	// established stream its forwardGrace first, so a
-	// normally retiring session cannot truncate the relay's
-	// final write (rework round 4, P0-1).
+	// session-done case splits by the preservation
+	// predicate: a stream the predicate does not preserve —
+	// still being established, or established without a
+	// provable clean chain — is cancelled with the session
+	// at once; a preserved stream keeps its completion
+	// lifecycle past the session's end, watched for its
+	// stream-done with the forwardGrace timer as backstop
+	// only, so a normally retiring session cannot truncate
+	// the relay's final write (rework round 4, P0-1; round
+	// 5, NEW-P1-3/4/5).
 	bridgeCtx, bridgeStop := context.WithCancel(context.Background())
 	stream.pendingStop = func() bool {
 		bridgeStop()
@@ -1904,19 +1923,40 @@ func (s *Session) newStreamHandlerContext(stream *Stream) context.Context {
 				cancel()
 				return
 			}
-			// Established: detach. The bridge exits and a
-			// timer delivers the deferred cancellation
-			// after the forward grace, so no goroutine
-			// outlives the session for the grace window —
-			// the relay's completion in the meantime
-			// retires its own context-derived resources
-			// (and a removal path can still cancel the
-			// context directly through pendingCancel).
+			// Preserved: the relay owns completion on a
+			// lifecycle independent of the session. Its
+			// completion closes the stream, and that
+			// terminal transition — not the grace timer —
+			// is this context's normal retirement: the
+			// completion hook armed on the stream below
+			// fires the cancellation the moment the
+			// stream aborts or is closed (Stream.Close
+			// funnels through abort), whenever that lands
+			// relative to the session's end. The timer is
+			// only the backstop for a relay that never
+			// finishes, and a hook that already fired
+			// makes its later firing a no-op. (Rework
+			// round 5, NEW-P1-5: the round 4 bridge armed
+			// a bare AfterFunc here and nothing else, so
+			// a completion landing after the session
+			// ended closed a stream nobody was listening
+			// to and the context waited out the whole
+			// grace — ~30s in production — despite
+			// forwarding having finished. The hook is a
+			// stream-side callback rather than a watcher
+			// goroutine precisely so no goroutine stays
+			// parked on the stream past the session's
+			// end: the drain tests' synctest bubbles
+			// treat a parked goroutine as a deadlock,
+			// and a leaked watcher per preserved stream
+			// would be the same leak in production
+			// clothing.)
 			grace := s.forwardGrace
 			if grace <= 0 {
 				grace = sessionDrainGrace
 			}
 			time.AfterFunc(grace, cancel)
+			stream.armPreserveCancel(cancel)
 		}
 	}()
 	return handlerCtx
@@ -2017,26 +2057,71 @@ func (stream *Stream) gracefulDrained() bool {
 
 // teardownPreservesForwarding reports whether a stream's
 // forwarding survives the session's end on its own lifecycle
-// (the forward grace then bounds it): either the stream is
-// established — its relay owns completion — or the session
-// is ending on a clean transport EOF after the peer's FIN,
-// so everything the peer will ever send is already in the
-// receive buffer and the (possibly still-establishing)
-// handler must be allowed to drain it to the destination
-// (rework round 4, P0-1). Any other ending — hard error,
-// reset, mid-stream disappearance — preserves nothing, and
-// cancellation stays prompt.
+// (completion then retires it, the forward grace bounds it).
+// The round 4 predicate preserved too much, in both of its
+// branches (rework round 5, NEW-P1-3 / NEW-P1-4):
+//
+//   - It preserved UNESTABLISHED streams whenever the
+//     session ended on a clean transport EOF after the
+//     peer's FIN. A stream still inside its dial has no
+//     relay and nothing to drain with; preserving it left
+//     the dial running after the session was gone — up to
+//     the whole forward grace — and whether the dial died
+//     with the session depended on the race between the
+//     FIN/EOF landing and the dial completing (gate
+//     review: 10/10). Session termination now cancels every
+//     unestablished stream's dial context immediately, on
+//     every teardown shape, and starts no new dials.
+//   - For established streams it never asked whether the
+//     half-close chain had actually completed, so an
+//     abnormal EOF teardown — peer FIN'd, but the local
+//     direction never closed and the relay still mid-flight
+//     in both directions — was misjudged as a clean
+//     retirement and the forwarding waited out the grace
+//     instead of being cancelled promptly.
+//
+// Preservation therefore requires the provable clean chain:
+// the stream is established (its relay owns completion),
+// it was never reset, and either its data plane reached
+// the normal both-FIN drained end (gracefulDrained), or the
+// session is ending on a natural read-end EOF with BOTH
+// directions FIN-closed — the peer's FIN received (its
+// input is complete: nothing more can ever arrive) and the
+// local FIN sent (the relay already closed the stream's
+// write side, so nothing is owed to the peer either). The
+// receive buffer is deliberately NOT required to be empty:
+// at a real rotation teardown on the rig the upload stream
+// measurably still holds its full payload in the buffer —
+// the relay goroutine has not been scheduled into its
+// first read yet — and requiring it drained would
+// reintroduce exactly the round 4 truncation (the relay
+// consumes those already-delivered bytes within the grace,
+// or the grace reaps it). Anything else — hard error,
+// reset, an open local direction, a peer that vanished
+// mid-stream — preserves nothing, and cancellation stays
+// prompt. The one caller that holds s.mu (shutdown's
+// sweep) passes the terminal error it already captured;
+// the bridge reads it under the lock itself.
 func (s *Session) teardownPreservesForwarding(stream *Stream) bool {
-	if stream == nil {
-		return false
-	}
-	if stream.established.Load() {
-		return true
-	}
 	s.mu.Lock()
 	err := s.terminalErr
 	s.mu.Unlock()
-	return errors.Is(err, io.EOF) && stream.RemoteClosed()
+	return s.teardownPreservesForwardingErr(stream, err)
+}
+
+func (s *Session) teardownPreservesForwardingErr(stream *Stream, terminalErr error) bool {
+	if stream == nil || !stream.established.Load() {
+		return false
+	}
+	if stream.gracefulDrained() {
+		return true
+	}
+	if !errors.Is(terminalErr, io.EOF) || !stream.RemoteClosed() {
+		return false
+	}
+	stream.mu.Lock()
+	defer stream.mu.Unlock()
+	return stream.resetErr == nil && stream.localClosed
 }
 
 // cancelPendingDial stops a claimed-or-losing pending
@@ -2682,33 +2767,37 @@ func (s *Session) shutdown() {
 				// count (and a live dial) behind.
 				s.claimAsyncPendingLocked(stream)
 				s.releasePendingBuffered(stream)
-				// Forwarding survival at teardown (rework
-				// round 4, P0-1): a stream whose data plane
-				// is complete from the peer's side — either
-				// gracefully drained (both FINs, buffer
-				// empty, never aborted), or the peer closed
-				// the transport cleanly (io.EOF) after its
-				// FIN, so everything it will ever send is
-				// already in the receive buffer — keeps its
-				// handler context and is not aborted. The
-				// relay may not have READ that buffer yet:
-				// cancelling its context or aborting the
-				// stream here closes the destination
-				// mid-write and silently truncates the tail
-				// (at reuse rotation this fired on the
-				// server session's EOF teardown while the
-				// relay was still inside the target's
-				// delayed read, delivering 0 or partial
-				// uploads). The relay drains the buffer,
-				// hits EOF, and closes the stream itself; a
-				// relay that never does is bounded by the
-				// forward grace the handler-context bridge
-				// arms when the session ends. Any other
-				// teardown — hard error, reset, a peer that
-				// vanished mid-stream — keeps the prompt
-				// cancellation and abort, unchanged.
-				preserve := stream.gracefulDrained() ||
-					(errors.Is(s.terminalErr, io.EOF) && stream.RemoteClosed())
+				// Forwarding survival at teardown goes
+				// through the one predicate the
+				// handler-context bridge also uses (see
+				// teardownPreservesForwarding): an
+				// established stream whose clean chain is
+				// provable — gracefully drained, or a
+				// natural EOF with both directions
+				// FIN-closed and the stream never reset —
+				// keeps its handler context and is not
+				// aborted, because its relay may still be
+				// writing data it already read from the
+				// stream to the destination, and cancelling
+				// here closes that connection mid-write
+				// and silently truncates the tail (rework
+				// round 4, P0-1: at reuse rotation this
+				// fired on the server session's EOF
+				// teardown while the relay was still
+				// inside the target's delayed read,
+				// delivering 0 or partial uploads). The
+				// relay finishes, hits EOF, and closes the
+				// stream itself, which retires the context
+				// at once; a relay that never finishes is
+				// bounded by the forward grace. Every
+				// other stream — above all one still being
+				// established, whose dial must die with
+				// the session (rework round 5, NEW-P1-3),
+				// and an established one whose half-close
+				// chain never completed (NEW-P1-4) — keeps
+				// the prompt cancellation and abort,
+				// unchanged.
+				preserve := s.teardownPreservesForwardingErr(stream, reason)
 				if !preserve {
 					stream.cancelPendingDial()
 				}
@@ -3151,7 +3240,48 @@ func (st *Stream) abort(err error) {
 		})
 
 		close(st.done)
+
+		// A preserved stream's completion hook fires here:
+		// abort is the funnel every terminal transition
+		// passes through (Stream.Close calls abort), so
+		// this is where forwarding completion retires the
+		// handler context when the stream outlived its
+		// session (rework round 5, NEW-P1-5). The hook is
+		// taken under mu after done is closed, which pairs
+		// with armPreserveCancel's check under the same
+		// lock: either the hook was stored before this
+		// take and is consumed here, or done was already
+		// closed when the hook was armed and the arming
+		// side cancelled immediately — the cancellation
+		// cannot fall between the two.
+		st.mu.Lock()
+		hook := st.preserveCancel
+		st.preserveCancel = nil
+		st.mu.Unlock()
+		if hook != nil {
+			hook()
+		}
 	})
+}
+
+// armPreserveCancel registers the completion hook that
+// releases a preserved stream's handler context at the
+// stream's terminal transition (see the preserveCancel
+// field). If the stream already reached its terminal state
+// — its relay completed before the session-end bridge got
+// to arm the hook — the cancellation fires immediately
+// instead of being stored for an abort that already ran.
+func (st *Stream) armPreserveCancel(cancel context.CancelFunc) {
+	st.mu.Lock()
+	select {
+	case <-st.done:
+		st.mu.Unlock()
+		cancel()
+		return
+	default:
+	}
+	st.preserveCancel = cancel
+	st.mu.Unlock()
 }
 
 // isFullyClosed reports whether both stream directions are closed.
