@@ -2177,7 +2177,24 @@ func (s *Session) teardownPreservesForwardingErr(stream *Stream, terminalErr err
 	if stream.gracefulDrained() {
 		return true
 	}
-	if !errors.Is(terminalErr, io.EOF) || !stream.RemoteClosed() {
+	// The EOF test is deliberately the read loop's strict
+	// one — equality with io.EOF, not errors.Is. readLoop
+	// classifies only an EOF arriving between complete
+	// frames as graceful; a truncated frame header surfaces
+	// as an error that WRAPS io.EOF (the codec wraps the
+	// varint reader's bare EOF in "read stream ID: %w", and
+	// readLoop wraps again) and takes the failure path
+	// there. This branch is the not-yet-drained one, so
+	// judging it by the looser errors.Is misclassified a
+	// header-truncated teardown as a natural retirement and
+	// preserved a stream the read loop had already judged
+	// abnormal (rework round 7, NEW-P1-6: normal EOF
+	// preserved 10/10, header truncation also preserved
+	// 10/10, payload truncation correctly not). The
+	// already-drained branch above
+	// (gracefulDrained) needs no terminal classification
+	// and is unchanged.
+	if terminalErr != io.EOF || !stream.RemoteClosed() {
 		return false
 	}
 	stream.mu.Lock()
