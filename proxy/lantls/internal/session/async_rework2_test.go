@@ -642,22 +642,39 @@ func TestRejectedSetEvictionKeepsFreshEntries(t *testing.T) {
 	defer sess.Close()
 
 	sess.mu.Lock()
-	// One fresh rejection whose trailing data may still be
-	// in flight, buried under a full set of other fresh
-	// rejections.
-	sess.noteRejectedLocked(4242)
+	// Fill the set past its bound with fresh rejections, then
+	// record one more fresh rejection — whose trailing data
+	// may still be in flight — at the bound: its own
+	// insertion runs the eviction check, and a fresh entry
+	// must never be forgotten by it. (Since rework round 3
+	// eviction consumes the rejection queue in refusal order,
+	// the fresh entry is recorded after the fill so the
+	// entries aged below form the queue's expired prefix —
+	// the only aging pattern real time can produce.)
 	for id := uint32(100000); len(sess.rejected) <= maxRejectedStreamIDs; id++ {
 		sess.noteRejectedLocked(id)
 	}
+	sess.noteRejectedLocked(4242)
 	if !sess.isRejectedLocked(4242) {
 		sess.mu.Unlock()
 		t.Fatal("fresh rejection was forgotten when the set filled (wholesale clear or unsafe eviction)")
 	}
 	// Entries past the TTL are evictable: backdate everything
-	// except the fresh one, then insert past the bound.
+	// except the fresh one, then insert past the bound. The
+	// backdating ages the rejection queue's records together
+	// with the map entries — since rework round 3 eviction
+	// consumes the queue in refusal order (bonus P1), the two
+	// must tell the same time story, exactly as production
+	// insertions write them.
+	aged := time.Now().Add(-2 * rejectedStreamTTL)
 	for id := range sess.rejected {
 		if id != 4242 {
-			sess.rejected[id] = time.Now().Add(-2 * rejectedStreamTTL)
+			sess.rejected[id] = aged
+		}
+	}
+	for i := range sess.rejectedQueue {
+		if sess.rejectedQueue[i].id != 4242 {
+			sess.rejectedQueue[i].at = aged
 		}
 	}
 	before := len(sess.rejected)

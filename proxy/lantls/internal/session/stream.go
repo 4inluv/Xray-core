@@ -302,6 +302,22 @@ type Session struct {
 	// forgotten (rework round 2, P1-1).
 	rejected map[uint32]time.Time
 
+	// rejectedQueue is the rejection order behind the
+	// rejected map: one record per noteRejectedLocked call,
+	// appended in refusal order (mu held, so the order is
+	// also time order). Eviction consumes it from the front
+	// (rejectedHead), which makes expiring old rejections an
+	// amortized O(1) prefix drop instead of a full-map scan
+	// on every insertion past the bound (rework round 3,
+	// bonus P1: at the bound, a scan-per-insert is quadratic
+	// in a sustained rejection stream). A queue record drops
+	// its map entry only when the map still carries that
+	// record's exact refusal time — a stream refused twice
+	// keeps its fresh record when the stale one reaches the
+	// front.
+	rejectedQueue []rejectedRecord
+	rejectedHead  int
+
 	// provisionalSettings marks a client session created from
 	// conservative provisional settings with no negotiation
 	// cache behind it (cold-start Settings pipelining). The
@@ -382,6 +398,18 @@ type Stream struct {
 	// performs the terminal actions, so a stream can never be
 	// confirmed and reset by two paths at once.
 	acceptPhase atomic.Uint32
+	// established records that the accepting side's handler
+	// has returned success: establishment is over and a relay
+	// owns the stream's forwarding. It separates the handler
+	// context's four lifecycles (see newStreamHandlerContext):
+	// before establishment, stream removal cancels the context
+	// to stop an in-flight dial; after it, a removal caused by
+	// the normal both-FIN drain must NOT cancel it — the relay
+	// may still hold data it read from the stream and has not
+	// finished writing to the destination, and cancelling
+	// would close the destination connection mid-write and
+	// silently truncate the tail (rework round 3, NEW-P0-1).
+	established atomic.Bool
 	// rstClaimed arbitrates the stream's terminal RST: the
 	// first terminal path to claim it is the only one that
 	// puts an RST on the wire for this stream. The pending
@@ -1432,6 +1460,14 @@ func (st *Stream) lockWrite(ctx context.Context) error {
 
 func (st *Stream) unlockWrite() { st.writeGate <- struct{}{} }
 
+// rejectedRecord is one entry of the session's rejection
+// queue (see Session.rejectedQueue): a refused stream ID and
+// the time of that refusal.
+type rejectedRecord struct {
+	id uint32
+	at time.Time
+}
+
 // noteRejectedLocked records a stream ID refused at SYN
 // admission (s.mu held). See Session.rejected for the
 // retention rules: at the soft bound, only entries older
@@ -1439,19 +1475,47 @@ func (st *Stream) unlockWrite() { st.writeGate <- struct{}{} }
 // always recorded, even if that grows the set past the
 // bound, because forgetting it could turn its trailing data
 // into a session-fatal unknown-stream error (P1-1).
+//
+// Eviction walks the rejection queue from its front —
+// refusals are appended in time order, so every expired
+// entry forms a prefix — instead of scanning the whole map
+// on every insertion past the bound (rework round 3, bonus
+// P1). The walk stops at the first still-fresh record; if
+// nothing at the front has expired, the set grows past the
+// bound exactly as before.
 func (s *Session) noteRejectedLocked(id uint32) {
 	if s.rejected == nil {
 		s.rejected = make(map[uint32]time.Time)
 	}
+	now := time.Now()
 	if len(s.rejected) >= maxRejectedStreamIDs {
-		cutoff := time.Now().Add(-rejectedStreamTTL)
-		for rid, at := range s.rejected {
-			if at.Before(cutoff) {
-				delete(s.rejected, rid)
+		cutoff := now.Add(-rejectedStreamTTL)
+		for s.rejectedHead < len(s.rejectedQueue) {
+			front := s.rejectedQueue[s.rejectedHead]
+			if !front.at.Before(cutoff) {
+				break
+			}
+			s.rejectedHead++
+			// Drop the map entry only if it still carries
+			// THIS refusal's time: a stream refused again
+			// since has a fresh record that must survive
+			// its stale queue entry reaching the front.
+			if at, ok := s.rejected[front.id]; ok && at.Equal(front.at) {
+				delete(s.rejected, front.id)
 			}
 		}
+		// Compact the consumed prefix occasionally so the
+		// backing array does not trail the live queue.
+		if s.rejectedHead >= 4096 {
+			s.rejectedQueue = append(
+				s.rejectedQueue[:0],
+				s.rejectedQueue[s.rejectedHead:]...,
+			)
+			s.rejectedHead = 0
+		}
 	}
-	s.rejected[id] = time.Now()
+	s.rejected[id] = now
+	s.rejectedQueue = append(s.rejectedQueue, rejectedRecord{id: id, at: now})
 }
 
 // isRejectedLocked reports whether id was refused at SYN
@@ -1609,6 +1673,14 @@ func (s *Session) handleIncomingSYN(
 			destination,
 		)
 
+		if err == nil {
+			// Establishment succeeded: the handler's relay
+			// owns forwarding now, and a later both-FIN
+			// removal must not cancel its context
+			// (NEW-P0-1).
+			stream.markEstablished()
+		}
+
 		if stopped(stream.done) {
 			return
 		}
@@ -1664,16 +1736,39 @@ func (s *Session) handleIncomingSYN(
 
 // newStreamHandlerContext builds the stream-scoped context an
 // incoming stream's handler runs under (s.mu held; the result
-// is stored on the stream for the removal path). The context
-// is cancelled when the session ends, when the stream is
-// aborted (deadline, peer reset, removal), and by nothing
-// else. In particular a successful handler return does NOT
-// cancel it — the handler's relay derives its lifetime from
-// this context, so cancelling on success would kill the
-// forwarding it just started. The deadline path cancels it
-// indirectly by aborting the stream, which fires the
-// stream-done hook. Removal cancels it directly through
-// Stream.cancelPendingDial.
+// is stored on the stream for the removal path).
+//
+// The context serves four distinct lifecycles, which must not
+// be conflated (rework round 3, NEW-P0-1):
+//
+//   - Dial cancellation: while establishment is in flight
+//     (handler not yet returned), removing the stream cancels
+//     the context so the dial stops (cancelPendingDial, from
+//     removeStream / shutdown).
+//   - Abnormal termination: aborting the stream (peer reset,
+//     deadline, local close, teardown) closes stream.done,
+//     whose bridge below cancels the context, so a relay
+//     blocked writing to the destination is interrupted
+//     promptly.
+//   - Normal half-close: one direction's FIN changes nothing
+//     here; the relay half-closes the other endpoint itself.
+//   - Forwarding completion: once the handler has returned
+//     success (Stream.established) and both directions have
+//     FIN-closed with the receive buffer drained, removing
+//     the stream from the table is pure bookkeeping — the
+//     receive buffer being empty means the data was TAKEN,
+//     not that it was WRITTEN to the destination. Removal
+//     therefore skips cancelPendingDial in exactly that state
+//     (see removeStream), and the relay finishes its last
+//     write and its destination CloseWrite on its own
+//     lifetime; its completion closes the stream, which
+//     releases this context through the same bridge.
+//
+// A successful handler return by itself does NOT cancel the
+// context — the handler's relay derives its lifetime from it,
+// so cancelling on success would kill the forwarding it just
+// started. The deadline path cancels indirectly by aborting
+// the stream, which fires the stream-done hook.
 func (s *Session) newStreamHandlerContext(stream *Stream) context.Context {
 	var cancel context.CancelFunc
 	handlerCtx, cancel := context.WithCancel(s.ctx)
@@ -1684,7 +1779,9 @@ func (s *Session) newStreamHandlerContext(stream *Stream) context.Context {
 	// pendingStop detaches the bridge once the stream
 	// resolves, so a confirmed stream's relay — which
 	// derives its lifetime from handlerCtx — is never
-	// cancelled by it afterwards.
+	// cancelled by it afterwards. The session-done case is
+	// the backstop that retires the bridge when the session
+	// ends, whatever state the stream was removed in.
 	bridgeCtx, bridgeStop := context.WithCancel(context.Background())
 	stream.pendingStop = func() bool {
 		bridgeStop()
@@ -1695,6 +1792,7 @@ func (s *Session) newStreamHandlerContext(stream *Stream) context.Context {
 		case <-stream.done:
 			cancel()
 		case <-bridgeCtx.Done():
+		case <-s.done:
 		}
 	}()
 	return handlerCtx
@@ -1764,6 +1862,35 @@ func (s *Session) releasePendingBuffered(stream *Stream) {
 	}
 }
 
+// markEstablished records that the accepting side's handler
+// returned success for this stream: establishment is over and
+// the handler's relay owns forwarding from here on. Called on
+// both admission paths (synchronous and two-phase).
+func (stream *Stream) markEstablished() {
+	stream.established.Store(true)
+}
+
+// gracefulDrained reports whether the stream reached the
+// normal end of its data plane: the handler established it,
+// both directions FIN-closed, the receive buffer is fully
+// drained and the stream was never aborted. Removal in this
+// state must not cancel the handler context (see
+// newStreamHandlerContext): the relay may still be writing
+// the last bytes it read from the stream to the destination,
+// and the cancellation would close that connection mid-write.
+// Every other removal — mid-dial, aborted, reset — keeps the
+// cancellation, so a dial in flight or a relay on a dead
+// stream is still stopped promptly.
+func (stream *Stream) gracefulDrained() bool {
+	if stream == nil || !stream.established.Load() {
+		return false
+	}
+	stream.mu.Lock()
+	defer stream.mu.Unlock()
+	return stream.resetErr == nil && stream.localClosed &&
+		stream.remoteClosed && stream.recv.Len() == 0
+}
+
 // cancelPendingDial stops a claimed-or-losing pending
 // stream's handler context and its stream-done hook. Called
 // by stream removal, where the stream is gone for good and a
@@ -1811,6 +1938,13 @@ func (s *Session) completeAsyncOpen(
 		stream,
 		destination,
 	)
+
+	if err == nil {
+		// Establishment succeeded: the handler's relay owns
+		// forwarding now, and a later both-FIN removal must
+		// not cancel its context (NEW-P0-1).
+		stream.markEstablished()
+	}
 
 	if err != nil {
 		if !s.resolveAsyncPending(stream) {
@@ -1970,6 +2104,24 @@ func (s *Session) handleSYNACK(
 		// this SYN synchronously — e.g. its pending budget
 		// was exhausted — so the optimistic stream completes
 		// in one phase after all).
+		//
+		// The OK status is a business-write release exactly
+		// like Accepted — markReady below unblocks the
+		// opener's writers — so it stands behind the same
+		// authoritative-confirmation gate (rework round 3,
+		// NEW-P0-2; the round 2 P0-4 gate covered only
+		// Accepted, and an early OK on an unconfirmed
+		// session released writes against cached parameters
+		// the server has not agreed to for this session).
+		// Sessions without a settings correction in flight
+		// (settingsConfirm == nil — plain synchronous
+		// negotiation included) keep the existing behaviour.
+		if s.settingsConfirm != nil && s.negoState.Load() != negoConfirmed {
+			return fmt.Errorf(
+				"SYNACK OK before authoritative settings confirmed for stream %d",
+				frame.StreamID,
+			)
+		}
 		for {
 			phase := stream.openPhase.Load()
 			if phase == openPhaseClosed {
@@ -2269,11 +2421,21 @@ func (s *Session) removeStream(id uint32) {
 
 		if stream != nil {
 			// A still-pending establishment loses its slot
-			// here; either way its handler context is
-			// cancelled — the stream is gone, so a dial
-			// still in flight must stop.
+			// here. Its handler context is cancelled — the
+			// stream is gone, so a dial still in flight must
+			// stop — EXCEPT when the stream reached the
+			// normal end of its data plane (established,
+			// both FINs, buffer drained, never aborted):
+			// that removal is bookkeeping for a relay that
+			// may still be writing its last-read bytes to
+			// the destination, and cancelling would close
+			// the destination mid-write and silently
+			// truncate the tail (rework round 3, NEW-P0-1;
+			// see gracefulDrained).
 			s.claimAsyncPendingLocked(stream)
-			stream.cancelPendingDial()
+			if !stream.gracefulDrained() {
+				stream.cancelPendingDial()
+			}
 			if stream.openTimer != nil {
 				stream.openTimer.Stop()
 				stream.openTimer = nil
@@ -2390,7 +2552,14 @@ func (s *Session) shutdown() {
 				// count (and a live dial) behind.
 				s.claimAsyncPendingLocked(stream)
 				s.releasePendingBuffered(stream)
-				stream.cancelPendingDial()
+				// Same NEW-P0-1 guard as removeStream: a
+				// gracefully drained stream's relay is not
+				// cancelled by its bookkeeping removal. (The
+				// session context cancellation below still
+				// ends every handler context at teardown.)
+				if !stream.gracefulDrained() {
+					stream.cancelPendingDial()
+				}
 				if stream.openTimer != nil {
 					stream.openTimer.Stop()
 					stream.openTimer = nil
@@ -2656,8 +2825,10 @@ func (st *Stream) Close() error {
 		// stream whose handler succeeded never has its RST
 		// claimed by the establishment paths, so a normal
 		// close still sends it.
+		wonPendingClaim := false
 		if st.acceptPhase.Load() == asyncPhasePending {
 			if st.session.resolveAsyncPending(st) {
+				wonPendingClaim = true
 				st.session.releasePendingBuffered(st)
 			}
 		}
@@ -2679,6 +2850,27 @@ func (st *Stream) Close() error {
 					err = st.session.sendFrame(st.session.ctx, frame)
 				}
 				sendErr = err
+				if err != nil && wonPendingClaim {
+					// This close won the establishment claim
+					// for an Accepted stream, so the RST it
+					// just failed to queue is the stream's
+					// ONLY terminal signal: the rstClaimed
+					// arbitration means no other path will
+					// ever send one. Returning the error and
+					// dropping the stream locally would leave
+					// the opener waiting out its full
+					// second-phase deadline against a live
+					// session, so the failure takes the same
+					// deterministic convergence as a failed
+					// CONNECTED / timeout RST (rework round 3,
+					// NEW-P1-1): terminate the session, the one
+					// outcome the opener is guaranteed to
+					// observe.
+					st.session.fail(fmt.Errorf(
+						"send pending stream reset for stream %d: %w",
+						st.id, err,
+					))
+				}
 				st.unlockWrite()
 			}
 		}
