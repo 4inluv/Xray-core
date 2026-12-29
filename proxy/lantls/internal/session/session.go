@@ -751,9 +751,10 @@ func runServerSession(
 	}
 
 	configured := ServerSettings{
-		UDPClose:  s.cfg.UDP.Enabled,
-		AsyncOpen: true,
-		V2:        advertiseV2(s.cfg.Protocol, s.cfg.Padding),
+		UDPClose:       s.cfg.UDP.Enabled,
+		AsyncOpen:      true,
+		OptimisticOpen: true,
+		V2:             advertiseV2(s.cfg.Protocol, s.cfg.Padding),
 		IdleTimeoutSeconds: uint32(
 			s.cfg.Session.IdleTimeoutSeconds,
 		),
@@ -860,6 +861,7 @@ func runServerSession(
 		sess.udpCloseRole.Store(uint32(udpRoleServer))
 	}
 	sess.asyncOpen.Store(negotiated.AsyncOpen)
+	sess.optimisticOpen.Store(negotiated.OptimisticOpen)
 	sess.SetCounters(s.counters)
 	sess.ctx = egress.WithPolicy(sess.ctx, s.cfg.EgressAllow, s.counters)
 
@@ -1543,6 +1545,21 @@ func (c *Client) dialSessionSync(
 		stop()
 		return nil, false, fmt.Errorf("%w: unsolicited async open", ErrInvalidServerSettings)
 	}
+	if serverSettings.AsyncOpen && serverSettings.V2 == nil {
+		_ = conn.Close()
+		stop()
+		return nil, false, fmt.Errorf("%w: async open without v2 settings", ErrInvalidServerSettings)
+	}
+	if serverSettings.OptimisticOpen && first.MaxVersion < optimisticOpenVersion {
+		_ = conn.Close()
+		stop()
+		return nil, false, fmt.Errorf("%w: unsolicited optimistic open", ErrInvalidServerSettings)
+	}
+	if serverSettings.OptimisticOpen && (!serverSettings.AsyncOpen || serverSettings.V2 == nil) {
+		_ = conn.Close()
+		stop()
+		return nil, false, fmt.Errorf("%w: optimistic open without async open or v2 settings", ErrInvalidServerSettings)
+	}
 	if !singleFlight {
 		// Legacy two-step: the server's reply carried its V2
 		// parameters; confirm ours in a second Settings before
@@ -1603,6 +1620,7 @@ func (c *Client) dialSessionSync(
 		sess.udpCloseRole.Store(uint32(udpRoleClient))
 	}
 	sess.asyncOpen.Store(serverSettings.AsyncOpen)
+	sess.optimisticOpen.Store(serverSettings.OptimisticOpen)
 	c.recordNegotiation(serverSettings)
 
 	attachSessionControllers(sess, 0)
@@ -1621,11 +1639,12 @@ func (c *Client) dialSessionSync(
 // Session.applyServerSettings) before any SYNACK is processed.
 //
 // If the session dies before the correction arrives, the cached
-// settings are dropped (see watchOptimisticSession): the next
-// dial then negotiates synchronously, which can authoritatively
-// detect a server that predates single-flight negotiation. The
-// early close alone is not evidence of that — a short-lived
-// client may simply close first (Fix B).
+// settings are dropped (see the onNegoUnconfirmedDeath hook
+// installed below): the next dial then negotiates synchronously,
+// which can authoritatively detect a server that predates
+// single-flight negotiation. The early close alone is not
+// evidence of that — a short-lived client may simply close
+// first (Fix B).
 func (c *Client) dialSessionOptimistic(
 	ctx context.Context,
 	codec *protocol.CommandCodec,
@@ -1695,53 +1714,44 @@ func (c *Client) dialSessionOptimistic(
 	// this session, so acting on it pre-correction is safe.
 	// The provisional settings never carry it.
 	sess.asyncOpen.Store(cached.AsyncOpen)
+	// Local optimistic open is NEVER inherited, not even from
+	// a real cache: sending data before any acknowledgement
+	// waits for this session's own authoritative correction.
+	sess.localFrameCeiling = maxFrame
 	sess.provisionalSettings = provisional
 	sess.settingsConfirm = make(chan struct{})
 	sess.onServerSettings = func(settings ServerSettings) {
 		c.recordNegotiation(settings)
 	}
+	// If the session dies before its correction arrives, the
+	// fallback state must be recorded before any redial can
+	// observe the death. The hook runs synchronously inside
+	// the session's teardown, ahead of Done closing (the
+	// previous watcher goroutine could lose that race and let
+	// a redial go optimistic against a server that had just
+	// rejected the optimistic flight). A provisional session
+	// has no cache to invalidate; instead the next dial is
+	// forced onto the synchronous path so a server that
+	// rejects the optimistic cold start is detected
+	// authoritatively instead of being retried optimistically
+	// forever. A cached session drops its cache so the next
+	// dial negotiates synchronously, which can
+	// authoritatively detect a server that predates
+	// single-flight negotiation. The server is NOT marked
+	// legacy either way: an early close is not evidence of
+	// rejection — a short-lived client may simply close first
+	// (Fix B). Only the synchronous path may record the
+	// legacy mark.
+	sess.onNegoUnconfirmedDeath = func() {
+		if provisional {
+			c.markColdOptimisticFailed()
+		} else {
+			c.invalidateNegotiationCache()
+		}
+	}
 
 	attachSessionControllers(sess, 0)
 	sess.launch()
 
-	go c.watchOptimisticSession(sess)
-
 	return sess, nil
-}
-
-// watchOptimisticSession observes an optimistic session until
-// the server's correction frame is applied or the session ends.
-//
-// If the session ends first, the cached settings are dropped so
-// the next dial negotiates synchronously. The server is NOT
-// marked legacy: an early close is not evidence that the server
-// rejected single-flight negotiation — a short-lived client (a
-// benchmark, a quick probe) may close before the correction is
-// processed even against a current server, and marking it
-// legacy sent the next dial through the two-step detour only
-// for that success to clear the mark again (fast/slow
-// alternation, Fix B). Only the synchronous path, which waits
-// for the server's reply, may record the legacy mark.
-func (c *Client) watchOptimisticSession(sess *Session) {
-	select {
-	case <-sess.settingsConfirm:
-	case <-sess.Done():
-		// The correction may have landed in the same instant
-		// the session ended; keep the fresh cache in that case.
-		select {
-		case <-sess.settingsConfirm:
-		default:
-			if sess.provisionalSettings {
-				// A provisional session has no cache to
-				// invalidate; instead, force the next dial
-				// onto the synchronous path so a server
-				// that rejects the optimistic cold start
-				// is detected authoritatively instead of
-				// being retried optimistically forever.
-				c.markColdOptimisticFailed()
-			} else {
-				c.invalidateNegotiationCache()
-			}
-		}
-	}
 }

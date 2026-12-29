@@ -683,12 +683,15 @@ func TestOptimisticShortSessionDoesNotMarkLegacy(t *testing.T) {
 	}
 }
 
-// TestOptimisticWatcherDropsCacheWithoutLegacyMark drives the
-// optimistic-session watcher directly: a session that ends
-// before its correction arrives must cost the client its cached
-// settings (so the next dial negotiates synchronously) but must
-// not produce a legacy mark.
-func TestOptimisticWatcherDropsCacheWithoutLegacyMark(t *testing.T) {
+// TestOptimisticUnconfirmedDeathDropsCacheWithoutLegacyMark
+// drives the unconfirmed-death hook directly: a session that
+// ends before its correction arrives must cost the client its
+// cached settings (so the next dial negotiates synchronously)
+// but must not produce a legacy mark. The hook runs
+// synchronously inside the session teardown, before Done
+// closes, so by the time Close returns the cache must already
+// be gone — no polling, no watcher race.
+func TestOptimisticUnconfirmedDeathDropsCacheWithoutLegacyMark(t *testing.T) {
 	client := &Client{}
 	client.recordNegotiation(ServerSettings{
 		MaxStreams: 4,
@@ -708,26 +711,22 @@ func TestOptimisticWatcherDropsCacheWithoutLegacyMark(t *testing.T) {
 	}
 
 	sess.settingsConfirm = make(chan struct{})
+	sess.onNegoUnconfirmedDeath = func() {
+		client.invalidateNegotiationCache()
+	}
 	sess.launch()
-
-	go client.watchOptimisticSession(sess)
 
 	// End the session without any correction arriving.
 	_ = sess.Close()
+	<-sess.Done()
 
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		cachedNow, legacy := client.negotiationSnapshot()
-		if legacy {
-			t.Fatal("watcher marked the server legacy on an unconfirmed session end")
-		}
-		if cachedNow == nil {
-			return // cache dropped, no legacy mark: correct
-		}
-		time.Sleep(10 * time.Millisecond)
+	cachedNow, legacy := client.negotiationSnapshot()
+	if legacy {
+		t.Fatal("unconfirmed session end marked the server legacy")
 	}
-
-	t.Fatal("watcher did not drop the cached settings after the unconfirmed session ended")
+	if cachedNow != nil {
+		t.Fatal("cached settings survived an unconfirmed session end")
+	}
 }
 
 // TestNegotiationForcedLegacy: a client that believes the server

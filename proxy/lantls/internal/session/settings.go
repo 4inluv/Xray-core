@@ -39,12 +39,20 @@ const (
 	// Version 3 offers UDP_CLOSE + ACK in the existing max_version field.
 	// The two-step compatibility path deliberately advertises version 2.
 	udpCloseVersion byte = 3
+
+	// optimisticOpenVersion is the first protocol version
+	// whose clients may send stream data before any server
+	// acknowledgement, and only when the server confirms the
+	// separate optimistic_open capability (see ServerSettings).
+	// Version 4's async_open alone does NOT imply it: a v4 peer
+	// accepts data only after its Accepted reply.
+	optimisticOpenVersion byte = 5
 	// Version 4 offers two-phase (async) stream establishment in
 	// the same max_version field: the server may answer a SYN
 	// with SYNACK Accepted and confirm the destination
 	// connection later with CmdStreamConnected.
 	asyncOpenVersion       byte = 4
-	CurrentProtocolVersion byte = asyncOpenVersion
+	CurrentProtocolVersion byte = optimisticOpenVersion
 )
 
 var (
@@ -98,6 +106,18 @@ type ServerSettings struct {
 	// V2 parameters) in its initial Settings; false is omitted
 	// from the wire, so older clients never see the field.
 	AsyncOpen bool `json:"async_open,omitempty"`
+
+	// OptimisticOpen confirms that the accepting side
+	// tolerates stream data arriving before its first
+	// acknowledgement (local optimistic open). It is an
+	// independent capability from AsyncOpen: two-phase replies
+	// alone do not imply the peer built receive state early
+	// enough — or safely enough (rejected-stream trailing
+	// data) — for pre-acknowledgement data. Only ever set when
+	// AsyncOpen is also confirmed, the client offered version
+	// 5, and V2 parameters were exchanged; false is omitted
+	// from the wire.
+	OptimisticOpen bool `json:"optimistic_open,omitempty"`
 
 	V2 *V2Settings `json:"v2,omitempty"`
 }
@@ -159,6 +179,12 @@ func (s ClientSettings) Validate() error {
 func (s ServerSettings) Validate() error {
 	if s.UDPClose && s.V2 == nil {
 		return fmt.Errorf("%w: UDP_CLOSE requires v2 settings", ErrInvalidServerSettings)
+	}
+	if s.AsyncOpen && s.V2 == nil {
+		return fmt.Errorf("%w: async open requires v2 settings", ErrInvalidServerSettings)
+	}
+	if s.OptimisticOpen && !s.AsyncOpen {
+		return fmt.Errorf("%w: optimistic open requires async open", ErrInvalidServerSettings)
 	}
 	if s.V2 != nil {
 		if err := s.V2.Validate(); err != nil {
@@ -457,6 +483,13 @@ func NegotiateServerSettings(
 	// exchange, because early data is bounded by its credit.
 	configured.AsyncOpen = configured.AsyncOpen && client.MaxVersion >= asyncOpenVersion &&
 		client.V2 != nil && configured.V2 != nil
+	// Local optimistic open is a separate capability on top of
+	// async open (version 5): the client may put data on the
+	// wire before any acknowledgement, so the server must
+	// explicitly confirm it built the rejected-stream trailing
+	// data handling that makes that safe.
+	configured.OptimisticOpen = configured.OptimisticOpen && configured.AsyncOpen &&
+		client.MaxVersion >= optimisticOpenVersion
 	if client.MaxVersion < 2 {
 		configured.V2 = nil
 	}

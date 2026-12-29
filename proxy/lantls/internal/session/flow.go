@@ -9,8 +9,8 @@ import (
 	"github.com/xtls/xray-core/proxy/lantls/internal/protocol"
 )
 
-var errProvisionalNoV2 = errors.New(
-	"provisional session: server does not advertise V2 settings",
+var errOptimisticSettingsNoV2 = errors.New(
+	"optimistic session: server does not advertise V2 settings",
 )
 
 // flowState owns both directional session counters and each Stream's credit
@@ -60,9 +60,19 @@ func (s *Session) reserve(ctx context.Context, st *Stream, want int) (int, error
 		}
 		f.mu.Lock()
 		n := min(want, st.sendLeft, f.sendLeft)
+		if st.earlyDataCap > 0 {
+			// Establishment is incomplete: the per-phase
+			// early-data allowance (optimistic hard cap, then
+			// the Accepted sub-limit) bounds this stream on
+			// top of the peer's credit. The credit counters
+			// still rule — the allowance only ever grants
+			// less, never more.
+			n = min(n, st.earlyDataCap-st.earlyDataSent)
+		}
 		if n > 0 {
 			st.sendLeft -= n
 			f.sendLeft -= n
+			st.earlyDataSent += n
 			f.mu.Unlock()
 			return n, nil
 		}
@@ -89,6 +99,25 @@ func (s *Session) refund(st *Stream, n int) {
 	f.mu.Lock()
 	st.sendLeft += n
 	f.sendLeft += n
+	if st.earlyDataSent > 0 {
+		st.earlyDataSent = max(0, st.earlyDataSent-n)
+	}
+	f.signalLocked()
+	f.mu.Unlock()
+}
+
+// setEarlyDataCap moves a stream's early-data allowance to a
+// new phase bound (0 lifts it) and wakes writers blocked on
+// the old one. Called only by the read loop's phase
+// transitions, so allowance changes are ordered with the
+// frames that caused them.
+func (s *Session) setEarlyDataCap(st *Stream, cap int) {
+	f := s.flow
+	if !f.enabled {
+		return
+	}
+	f.mu.Lock()
+	st.earlyDataCap = cap
 	f.signalLocked()
 	f.mu.Unlock()
 }
@@ -141,6 +170,14 @@ func (s *Session) consumeLocked(st *Stream, n int, force bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.buffered -= n
+	if st != nil && st.acceptPhase.Load() == asyncPhasePending {
+		// Bytes consumed while the stream is still pending
+		// leave the pending-buffered gauge here; whatever is
+		// still buffered at the terminal claim is released by
+		// releasePendingBuffered. The two never overlap: the
+		// claim flips the phase first.
+		s.counters.AddAsyncPendingBufferedBytes(int64(-n))
+	}
 	if f.enabled {
 		f.recvConsumed += n
 		if st != nil {
@@ -249,7 +286,7 @@ func (s *Session) dataFrameLimit() int {
 		}
 		n = min(n, s.peerSettings().MaxFrameSize)
 	}
-	return min(n, s.maxFrameSize)
+	return min(n, s.frameCeilingValue())
 }
 
 // applyServerSettings applies the server's authoritative settings
@@ -264,6 +301,13 @@ func (s *Session) dataFrameLimit() int {
 // advertisement, clamped so a shrinking window never revokes
 // credit already consumed; streams created later pick the new
 // values up from peerSettings.
+//
+// The negotiation outcome is a tri-state (negoState): this
+// function records confirmed or failed BEFORE closing
+// settingsConfirm, so waiters — the pool's redial decision and
+// UDP allocation — can distinguish a session whose negotiation
+// failed (and which is about to be torn down) from one that
+// merely has not been corrected yet.
 func (s *Session) applyServerSettings(frame *protocol.Frame) error {
 	settings, err := ParseServerSettingsFrame(frame)
 	if err != nil {
@@ -272,29 +316,63 @@ func (s *Session) applyServerSettings(frame *protocol.Frame) error {
 
 	// The reader applies at most one authoritative correction. A later
 	// SETTINGS frame must not switch capabilities on an active session.
-	if stopped(s.settingsConfirm) || (settings.UDPClose && !s.udpCloseOffered) {
+	if s.negoState.Load() != negoPending || (settings.UDPClose && !s.udpCloseOffered) {
 		return ErrInvalidServerSettings
 	}
-	if s.provisionalSettings && settings.V2 == nil {
-		// A provisional (cold-start) session enabled flow
-		// control from conservative defaults, but this server
-		// never advertises V2 parameters and will never send
-		// WINDOW_UPDATEs, so the session would stall once the
-		// provisional credit is spent. Record the authoritative
-		// settings and confirm them, so the negotiation cache
-		// keeps them, then fail the session: the pool redials
-		// and the synchronous path rebuilds the session in
-		// legacy flow mode. This is the one session-level
-		// fallback of cold-start Settings pipelining.
+	// Capabilities are never accepted half-set: two-phase open
+	// without the flow-control exchange that bounds its early
+	// data, or local optimistic open without two-phase open
+	// beneath it, means the peer's implementation is broken.
+	if settings.AsyncOpen && settings.V2 == nil {
+		return ErrInvalidServerSettings
+	}
+	if settings.OptimisticOpen && (!settings.AsyncOpen || settings.V2 == nil) {
+		return ErrInvalidServerSettings
+	}
+	if settings.V2 == nil && s.flow.enabled {
+		// This session enabled flow control from cached or
+		// provisional parameters, but the authoritative server
+		// does not advertise V2 at all and will never send
+		// WINDOW_UPDATEs, so the session would stall forever
+		// once the optimistic credit is spent. (Before this
+		// round only the no-cache provisional case was
+		// handled; a client WITH a V2 cache talking to a
+		// downgraded server hit the same stall.) Record the
+		// authoritative settings, mark the negotiation FAILED
+		// — visible to the pool and to UDP allocation before
+		// the teardown lands — then fail the session: the
+		// pool redials and the synchronous path rebuilds the
+		// session in legacy flow mode. This is the one
+		// session-level fallback of Settings pipelining.
 		if s.onServerSettings != nil {
 			s.onServerSettings(settings)
 		}
-		s.confirmOnce.Do(func() {
-			close(s.settingsConfirm)
-		})
-		return errProvisionalNoV2
+		s.failSettings()
+		return errOptimisticSettingsNoV2
 	}
 	s.asyncOpen.Store(settings.AsyncOpen)
+	s.optimisticOpen.Store(settings.OptimisticOpen)
+	if settings.V2 != nil {
+		// Converge the send-side frame ceiling on the
+		// authoritative advertisement: the provisional value
+		// (the protocol default) may overshoot a peer with a
+		// smaller ceiling, and a cached value may undershoot
+		// a peer that grew. The result equals what the
+		// synchronous path computes at construction,
+		// min(local ceiling, peer advertisement).
+		s.frameCeiling.Store(int64(min(s.localFrameCeiling, settings.V2.MaxFrameSize)))
+		// Rebuild the sustained-padding state from the
+		// authoritative mode: a correction that flips the
+		// negotiated mode (in either direction) must not
+		// leave the session padding — or not padding — under
+		// the mode it was created with.
+		if s.options.local != nil && s.options.local.PaddingMode == "sustained" &&
+			settings.V2.PaddingMode == "sustained" {
+			s.sustainedPad.Store(newSustainedPadding(s.options.padOverhead))
+		} else {
+			s.sustainedPad.Store(nil)
+		}
+	}
 	s.mu.Lock()
 	if settings.UDPClose {
 		s.udpCloseRole.Store(uint32(udpRoleClient))
@@ -337,9 +415,7 @@ func (s *Session) applyServerSettings(frame *protocol.Frame) error {
 		s.onServerSettings(settings)
 	}
 
-	s.confirmOnce.Do(func() {
-		close(s.settingsConfirm)
-	})
+	s.confirmSettings()
 
 	return nil
 }

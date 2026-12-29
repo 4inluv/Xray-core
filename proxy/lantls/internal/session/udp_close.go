@@ -107,7 +107,7 @@ func (s *Session) canFinishWrites() bool {
 }
 
 func (s *Session) handleUDPCloseFrame(f *protocol.Frame) error {
-	if err := f.Validate(s.maxFrameSize); err != nil {
+	if err := f.Validate(s.frameCeilingValue()); err != nil {
 		return err
 	}
 	// Even IDs, wrong directions and unnegotiated frames have no

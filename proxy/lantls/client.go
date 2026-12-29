@@ -236,6 +236,17 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 }
 
 func (c *Client) processTCP(ctx context.Context, link *transport.Link, pool *lsession.SessionPool, target lprotocol.Address, timer *signal.ActivityTimer, timeouts policy.Timeout) error {
+	// Note on success semantics (kept separate from the
+	// native client's SOCKS server on purpose): Xray's inbound
+	// has already replied SOCKS success to the application
+	// before this outbound dials, so two-phase and optimistic
+	// opening do not change any reply timing here — their
+	// gain on this side is that request data starts flowing
+	// toward the target earlier. OpenStream's return tiers
+	// still apply to failure presentation: with local
+	// optimistic open, admission/policy/target failures
+	// surface as a reset of this stream during the copies
+	// below, not as an error from this call.
 	stream, err := pool.OpenStream(ctx, target)
 	if err != nil {
 		return errors.New("failed to open lantls stream").Base(err)

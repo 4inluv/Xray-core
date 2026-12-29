@@ -35,6 +35,18 @@ type Counters struct {
 	streamsReset  atomic.Uint64
 	activeStreams atomic.Int64
 
+	// Async (two-phase) stream-open observability. These are
+	// gauges, not event counters: handlers currently running
+	// on the accepting side, egress dials currently in
+	// flight, and early-data bytes currently buffered against
+	// streams whose establishment has not resolved. They exist
+	// so resource bounds during slow-dial bursts can be proven
+	// from readings instead of inferred from after-the-fact
+	// probes.
+	asyncHandlersActive       atomic.Int64
+	asyncDialsActive          atomic.Int64
+	asyncPendingBufferedBytes atomic.Int64
+
 	// Frame metrics.
 	framesReceived atomic.Uint64
 	framesSent     atomic.Uint64
@@ -96,6 +108,11 @@ type Snapshot struct {
 	StreamsClosed uint64 `json:"streams_closed"`
 	StreamsReset  uint64 `json:"streams_reset"`
 	ActiveStreams int64  `json:"active_streams"`
+
+	// Async stream-open gauges (see Counters).
+	AsyncHandlersActive       int64 `json:"async_handlers_active"`
+	AsyncDialsActive          int64 `json:"async_dials_active"`
+	AsyncPendingBufferedBytes int64 `json:"async_pending_buffered_bytes"`
 
 	// Frame metrics.
 	FramesReceived uint64 `json:"frames_received"`
@@ -389,6 +406,37 @@ func (c *Counters) AddActiveStreams(delta int64) {
 	adjustGauge(&c.activeStreams, delta)
 }
 
+// AddAsyncHandlers adjusts the gauge of two-phase stream-open
+// handlers currently running on the accepting side.
+func (c *Counters) AddAsyncHandlers(delta int64) {
+	if c == nil {
+		return
+	}
+
+	adjustGauge(&c.asyncHandlersActive, delta)
+}
+
+// AddAsyncDials adjusts the gauge of egress dials currently in
+// flight.
+func (c *Counters) AddAsyncDials(delta int64) {
+	if c == nil {
+		return
+	}
+
+	adjustGauge(&c.asyncDialsActive, delta)
+}
+
+// AddAsyncPendingBufferedBytes adjusts the gauge of early-data
+// bytes currently buffered against unresolved two-phase
+// streams.
+func (c *Counters) AddAsyncPendingBufferedBytes(delta int64) {
+	if c == nil {
+		return
+	}
+
+	adjustGauge(&c.asyncPendingBufferedBytes, delta)
+}
+
 // IncFramesReceived records an incoming protocol frame.
 func (c *Counters) IncFramesReceived() {
 	if c == nil {
@@ -620,6 +668,10 @@ func (c *Counters) Snapshot() Snapshot {
 		StreamsClosed: c.streamsClosed.Load(),
 		StreamsReset:  c.streamsReset.Load(),
 		ActiveStreams: c.activeStreams.Load(),
+
+		AsyncHandlersActive:       c.asyncHandlersActive.Load(),
+		AsyncDialsActive:          c.asyncDialsActive.Load(),
+		AsyncPendingBufferedBytes: c.asyncPendingBufferedBytes.Load(),
 
 		FramesReceived: c.framesReceived.Load(),
 		FramesSent:     c.framesSent.Load(),

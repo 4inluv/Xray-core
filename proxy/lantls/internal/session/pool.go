@@ -863,6 +863,18 @@ func (p *SessionPool) OpenStreamWithClass(
 		stream, openErr := entry.session.openStream(ctx, destination, entry)
 
 		if openErr == nil {
+			// INVARIANT (no replay): a stream that was
+			// returned successfully is never retried or
+			// replaced by the pool, however it fails later.
+			// With local optimistic open the caller may
+			// already have sent business data on it before
+			// any server acknowledgement, and re-sending
+			// that data on a fresh stream could deliver it
+			// twice. Failures of returned streams surface to
+			// the caller, never to this retry loop; the loop
+			// below only ever sees opens that returned an
+			// error, which by construction have not carried
+			// caller data (the caller never saw the stream).
 			return stream, nil
 		}
 

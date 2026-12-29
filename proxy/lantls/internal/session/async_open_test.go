@@ -62,6 +62,10 @@ func makeAsyncPair(t *testing.T, serverAsync bool, handler IncomingStreamHandler
 		t.Fatal(err)
 	}
 	b.asyncOpen.Store(serverAsync)
+	// The opener keys its Accepted validation off its own
+	// negotiated flag, exactly as a real client session does
+	// after negotiation or correction.
+	a.asyncOpen.Store(serverAsync)
 	if configureServer != nil {
 		configureServer(b)
 	}
@@ -308,15 +312,21 @@ func TestAsyncPendingCapFallsBackToSync(t *testing.T) {
 }
 
 // TestAsyncPendingTimeoutResetsStream verifies a hung
-// establishment is reclaimed by the pending deadline and the
-// opener observes a reset.
+// establishment is reclaimed by the pending deadline, the
+// opener observes a reset, AND the deadline actually cancels
+// the handler's in-flight dial (the handler below can only
+// return through its context: if the timeout merely disowned
+// the stream without cancelling the handler's stream-scoped
+// context, this test would hang instead of passing).
 func TestAsyncPendingTimeoutResetsStream(t *testing.T) {
 	never := make(chan struct{})
+	handlerCancelled := make(chan error, 1)
 	handler := func(ctx context.Context, st *Stream, dst protocol.Address) error {
 		select {
 		case <-never:
 			return nil
 		case <-ctx.Done():
+			handlerCancelled <- ctx.Err()
 			return ctx.Err()
 		}
 	}
@@ -334,6 +344,15 @@ func TestAsyncPendingTimeoutResetsStream(t *testing.T) {
 
 	if err := st.WaitConnected(ctx); err == nil {
 		t.Fatal("WaitConnected succeeded for a hung open")
+	}
+
+	select {
+	case err := <-handlerCancelled:
+		if err == nil {
+			t.Fatal("handler context was cancelled with a nil error")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("pending deadline did not cancel the handler's context")
 	}
 
 	deadline := time.Now().Add(2 * time.Second)
@@ -364,19 +383,31 @@ func TestNegotiateAsyncOpenMatrix(t *testing.T) {
 		configured ServerSettings
 		client     ClientSettings
 		want       bool
+		wantErr    bool
 	}{
-		{"v4 client with V2", base, ClientSettings{ClientName: "c", MaxVersion: 4, V2: v2}, true},
-		{"v3 client", base, ClientSettings{ClientName: "c", MaxVersion: 3, V2: v2}, false},
-		{"v4 client without V2", base, ClientSettings{ClientName: "c", MaxVersion: 4}, false},
+		{"v4 client with V2", base, ClientSettings{ClientName: "c", MaxVersion: 4, V2: v2}, true, false},
+		{"v3 client", base, ClientSettings{ClientName: "c", MaxVersion: 3, V2: v2}, false, false},
+		{"v4 client without V2", base, ClientSettings{ClientName: "c", MaxVersion: 4}, false, false},
+		// A configured AsyncOpen without V2 is a
+		// misconfiguration, not a downgrade: validation
+		// rejects it outright (the capability is meaningless
+		// without the flow-control exchange that bounds its
+		// early data).
 		{"server without V2", ServerSettings{IdleTimeoutSeconds: 300, MaxStreams: 64, ReuseLimit: 2048, AsyncOpen: true},
-			ClientSettings{ClientName: "c", MaxVersion: 4, V2: v2}, false},
+			ClientSettings{ClientName: "c", MaxVersion: 4, V2: v2}, false, true},
 		{"server disabled", ServerSettings{IdleTimeoutSeconds: 300, MaxStreams: 64, ReuseLimit: 2048, V2: v2},
-			ClientSettings{ClientName: "c", MaxVersion: 4, V2: v2}, false},
+			ClientSettings{ClientName: "c", MaxVersion: 4, V2: v2}, false, false},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := NegotiateServerSettings(tc.configured, tc.client)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("negotiate succeeded, want a validation error")
+				}
+				return
+			}
 			if err != nil {
 				t.Fatalf("negotiate: %v", err)
 			}
@@ -426,7 +457,7 @@ func TestProvisionalServerSettingsShape(t *testing.T) {
 
 	got := provisionalServerSettings(cfg)
 
-	if got.AsyncOpen || got.UDPClose {
+	if got.AsyncOpen || got.UDPClose || got.OptimisticOpen {
 		t.Fatal("provisional settings must not carry unconfirmed capabilities")
 	}
 	if got.MaxStreams != DefaultMaxStreams || got.ReuseLimit != DefaultReuseLimit {
@@ -514,5 +545,9 @@ func TestProvisionalCorrectionWithoutV2FailsSession(t *testing.T) {
 	case <-sess.Done():
 	case <-time.After(2 * time.Second):
 		t.Fatal("provisional session did not fail after a V2-less correction")
+	}
+
+	if got := sess.negoState.Load(); got != negoFailed {
+		t.Fatalf("negotiation state = %d, want failed (%d)", got, negoFailed)
 	}
 }

@@ -63,6 +63,12 @@ func (p policy) permits(ip netip.Addr) bool {
 
 // DialContext includes DNS and all address attempts in the same timeout.
 func DialContext(ctx context.Context, d *net.Dialer, network string, target protocol.Address) (net.Conn, error) {
+	// Count the dial for its whole lifetime so the summary can
+	// show how many establishments are actually in flight.
+	p, _ := ctx.Value(policyKey{}).(policy)
+	p.counters.AddAsyncDials(1)
+	defer p.counters.AddAsyncDials(-1)
+
 	ctx, cancel := context.WithTimeout(ctx, d.Timeout)
 	defer cancel()
 	resolver := d.Resolver

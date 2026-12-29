@@ -278,6 +278,14 @@ func (m *UDPManager) openClient(ctx context.Context, target protocol.Address, re
 		case <-ctx.Done():
 		case <-m.ctx.Done():
 		}
+		// The wait ends on either outcome: a FAILED
+		// negotiation (e.g. the authoritative settings carry
+		// no V2 and the session is being torn down for a
+		// legacy redial) must not admit a UDP allocation in
+		// the window before the teardown lands.
+		if s.negoState.Load() == negoFailed {
+			return nil, ErrSessionClosed
+		}
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()

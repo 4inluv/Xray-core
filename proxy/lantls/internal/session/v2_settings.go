@@ -52,20 +52,32 @@ type sessionOptions struct {
 	sustained        *sustainedPadding
 	idleMin, idleMax time.Duration
 	chaffSize        int
+	// padOverhead is the configured sustained-padding overhead
+	// budget, retained even when sustained padding is not the
+	// mode this session was created with: the settings
+	// correction on an optimistic client session rebuilds the
+	// sustained state from it if the authoritative mode turns
+	// out to be sustained after all.
+	padOverhead int
 }
 
 func makeSessionOptions(p config.ProtocolConfig, pad config.PaddingConfig, relay int, local, peer *V2Settings) sessionOptions {
 	o := sessionOptions{
 		relayBuffer: relay, streamBuffer: p.MaxBufferPerStream, sessionBuffer: p.MaxBufferPerSession,
 		dataFrame: p.DataFrameSize, multiFrame: p.MultiStreamFrameSize, singleFrame: p.SingleStreamFrameSize,
+		// The idle/chaff parameters come from local configuration
+		// alone, so they are recorded regardless of the negotiated
+		// mode: the write loop's chaff timer and a later settings
+		// correction both rely on them.
+		idleMin:     time.Duration(pad.IdleMinSeconds) * time.Second,
+		idleMax:     time.Duration(pad.IdleMaxSeconds) * time.Second,
+		chaffSize:   pad.ChaffSize,
+		padOverhead: pad.MaxOverheadPercent,
 	}
 	if local != nil && peer != nil {
 		o.local, o.peer = local, peer
 		if local.PaddingMode == "sustained" && peer.PaddingMode == "sustained" {
 			o.sustained = newSustainedPadding(pad.MaxOverheadPercent)
-			o.idleMin = time.Duration(pad.IdleMinSeconds) * time.Second
-			o.idleMax = time.Duration(pad.IdleMaxSeconds) * time.Second
-			o.chaffSize = pad.ChaffSize
 		}
 	}
 	return o
