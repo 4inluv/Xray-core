@@ -263,11 +263,19 @@ func TestUnestablishedDialCancelledAtSessionEnd(t *testing.T) {
 // drained when the test tears the session down; with the
 // gate open from the start the relay drains the stream into
 // a gated destination write (the round 4 shape). The handler
-// context is captured for promptness assertions.
+// context is captured for promptness assertions. The parked
+// goroutine exits on relay-context cancellation as well as
+// on the gate release, and relayDone reports its exit, so a
+// teardown that cancels the handler context provably reaps
+// the goroutine too — a fixture goroutine parked with no
+// exit path would leak past the test that staged it
+// (rework round 6, P1-4 fixture hardening).
 type rework5GatedRelayHandler struct {
 	target  string
 	gate    *gatedConn
 	readRel chan struct{}
+
+	relayDone chan struct{}
 
 	mu  sync.Mutex
 	ctx context.Context
@@ -288,7 +296,14 @@ func (h *rework5GatedRelayHandler) handler() IncomingStreamHandler {
 		go func() {
 			defer cancel()
 			defer h.gate.Close()
-			<-h.readRel // park before the first stream read
+			if h.relayDone != nil {
+				defer close(h.relayDone)
+			}
+			select {
+			case <-h.readRel: // park before the first stream read
+			case <-relayCtx.Done():
+				return
+			}
 			mirrorRelay(relayCtx, stream, h.gate)
 			_ = stream.Close()
 		}()
@@ -376,8 +391,9 @@ func TestAbnormalEOFTeardownCancelsEstablishedStream(t *testing.T) {
 
 	target := startRecordingTarget(t)
 	h := &rework5GatedRelayHandler{
-		gate:    newGatedConn(nil),
-		readRel: make(chan struct{}), // never released: buffer cannot drain
+		gate:      newGatedConn(nil),
+		readRel:   make(chan struct{}), // never released: buffer cannot drain
+		relayDone: make(chan struct{}),
 	}
 	_, portStr, _ := net.SplitHostPort(target.addr)
 	port, _ := strconv.Atoi(portStr)
@@ -402,9 +418,15 @@ func TestAbnormalEOFTeardownCancelsEstablishedStream(t *testing.T) {
 	}
 
 	// The handler returned success (the stream is
-	// established) and the payload is provably still sitting
-	// in the server stream's receive buffer: the relay is
-	// parked before its first read.
+	// established), the peer's FIN has provably landed on
+	// the server stream (RemoteClosed — the round 6 fixture
+	// hardening requires the FIN's arrival to be staged
+	// explicitly, not inferred from the payload's: the two
+	// travel in separate frames and only the FIN completes
+	// the half of the chain this cell exercises), and the
+	// payload is provably still sitting in the server
+	// stream's receive buffer: the relay is parked before
+	// its first read.
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		server.mu.Lock()
@@ -423,11 +445,11 @@ func TestAbnormalEOFTeardownCancelsEstablishedStream(t *testing.T) {
 		srv.mu.Lock()
 		buffered := srv.recv.Len()
 		srv.mu.Unlock()
-		if buffered == len(payload) {
+		if buffered == len(payload) && srv.RemoteClosed() {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("receive buffer holds %d of %d bytes; fixture could not stage the undrained state", buffered, len(payload))
+			t.Fatalf("staged state never reached: receive buffer holds %d of %d bytes, remoteClosed=%v; fixture could not stage the undrained state", buffered, len(payload), srv.RemoteClosed())
 		}
 		time.Sleep(2 * time.Millisecond)
 	}
@@ -451,6 +473,18 @@ func TestAbnormalEOFTeardownCancelsEstablishedStream(t *testing.T) {
 	case <-hctx.Done():
 	case <-time.After(1 * time.Second):
 		t.Fatal("established stream with undrained buffer was preserved at EOF teardown: handler context still live 1s after session end (grace is 10s)")
+	}
+
+	// The cancellation must also reap the parked relay
+	// goroutine: it was blocked with no read in flight, and
+	// the round 6 fixture guarantees it an exit on the relay
+	// context — assert that exit actually happens, so the
+	// fixture can never silently park a goroutine past the
+	// test again.
+	select {
+	case <-h.relayDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("parked relay goroutine did not exit after its context was cancelled")
 	}
 }
 

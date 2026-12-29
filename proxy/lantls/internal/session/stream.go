@@ -422,7 +422,12 @@ type Stream struct {
 	acceptPhase atomic.Uint32
 	// established records that the accepting side's handler
 	// has returned success: establishment is over and a relay
-	// owns the stream's forwarding. It separates the handler
+	// owns the stream's forwarding. It is the ACCEPTING side's
+	// completion record only — an opening-side stream has no
+	// handler and never sets it; its equivalent record is
+	// openPhaseConnected. Lifecycle predicates must consult
+	// establishmentComplete, never this field alone (rework
+	// round 6, NEW-P0-3). It separates the handler
 	// context's four lifecycles (see newStreamHandlerContext):
 	// before establishment, stream removal cancels the context
 	// to stop an in-flight dial; after it, a removal caused by
@@ -2034,8 +2039,51 @@ func (stream *Stream) markEstablished() {
 	stream.established.Store(true)
 }
 
+// establishmentComplete reports whether this stream's
+// establishment completed, judged by the record of the side
+// that owns the stream (rework round 6, NEW-P0-3):
+//
+//   - Accepting side (incoming stream): the handler returned
+//     success — Stream.established.
+//   - Opening side (outgoing stream): the stream reached the
+//     confirmed open phase — openPhaseConnected, the terminal
+//     success phase of every admission path (synchronous
+//     SYNACK OK, two-phase CONNECTED, and an optimistic
+//     stream confirmed by SYNACK OK all land there; Accepted
+//     and LocalPending are NOT completion).
+//
+// The two records are role-disjoint — an incoming stream's
+// openPhase never leaves openPhaseNone, an outgoing stream
+// never sets established — so consulting both is exact, not
+// a heuristic. Rounds 3–5 keyed the preservation predicates
+// (gracefulDrained, teardownPreservesForwarding) on
+// established alone, a field only the accepting side ever
+// sets: on a client session the predicate could never hold,
+// so a normal server retirement aborted outgoing streams
+// whose download had fully arrived — confirmed, both
+// directions FIN-closed, never reset — and abort discarded
+// the unread receive buffer (gate review: 0 of 65536 bytes
+// readable on all three open paths; the pre-round-6 code
+// read them in full). The role audit behind this fix is
+// recorded in design §11.8: every other phase/counter the
+// two roles share is already keyed to its own role's record
+// (acceptPhase and the pending gauges are accepting-side
+// only, openPhase and the early-data cap are opening-side
+// only, the FIN/reset state both predicates combine with
+// this check is role-neutral).
+func (stream *Stream) establishmentComplete() bool {
+	if stream == nil {
+		return false
+	}
+	if stream.established.Load() {
+		return true
+	}
+	return stream.openPhase.Load() == openPhaseConnected
+}
+
 // gracefulDrained reports whether the stream reached the
-// normal end of its data plane: the handler established it,
+// normal end of its data plane: its establishment completed
+// (by its own role's record — see establishmentComplete),
 // both directions FIN-closed, the receive buffer is fully
 // drained and the stream was never aborted. Removal in this
 // state must not cancel the handler context (see
@@ -2046,7 +2094,7 @@ func (stream *Stream) markEstablished() {
 // cancellation, so a dial in flight or a relay on a dead
 // stream is still stopped promptly.
 func (stream *Stream) gracefulDrained() bool {
-	if stream == nil || !stream.established.Load() {
+	if stream == nil || !stream.establishmentComplete() {
 		return false
 	}
 	stream.mu.Lock()
@@ -2081,14 +2129,27 @@ func (stream *Stream) gracefulDrained() bool {
 //     instead of being cancelled promptly.
 //
 // Preservation therefore requires the provable clean chain:
-// the stream is established (its relay owns completion),
-// it was never reset, and either its data plane reached
-// the normal both-FIN drained end (gracefulDrained), or the
-// session is ending on a natural read-end EOF with BOTH
-// directions FIN-closed — the peer's FIN received (its
-// input is complete: nothing more can ever arrive) and the
-// local FIN sent (the relay already closed the stream's
-// write side, so nothing is owed to the peer either). The
+// the stream's establishment completed — judged by its own
+// role's record (establishmentComplete; rework round 6,
+// NEW-P0-3: rounds 3–5 asked only the accepting side's
+// record, so an outgoing stream could never qualify and a
+// retiring server silently discarded a client's fully
+// buffered download) — it was never reset, and either its
+// data plane reached the normal both-FIN drained end
+// (gracefulDrained), or the session is ending on a natural
+// read-end EOF with BOTH directions FIN-closed — the peer's
+// FIN received (its input is complete: nothing more can
+// ever arrive) and the local FIN sent (the relay already
+// closed the stream's write side, so nothing is owed to the
+// peer either). What preservation MEANS is role-shaped too:
+// for an incoming stream the handler context survives so
+// its relay can finish writing to the destination; for an
+// outgoing stream there is no handler context — the stream
+// is simply not aborted at teardown, so the receive buffer
+// survives for the application to drain on its own
+// schedule (bounded, as ever, by the negotiated windows),
+// while a stream that was reset, never confirmed, or whose
+// FIN chain is incomplete keeps the prompt abort unchanged. The
 // receive buffer is deliberately NOT required to be empty:
 // at a real rotation teardown on the rig the upload stream
 // measurably still holds its full payload in the buffer —
@@ -2110,7 +2171,7 @@ func (s *Session) teardownPreservesForwarding(stream *Stream) bool {
 }
 
 func (s *Session) teardownPreservesForwardingErr(stream *Stream, terminalErr error) bool {
-	if stream == nil || !stream.established.Load() {
+	if stream == nil || !stream.establishmentComplete() {
 		return false
 	}
 	if stream.gracefulDrained() {
@@ -2639,8 +2700,9 @@ func (s *Session) removeStream(id uint32) {
 			// here. Its handler context is cancelled — the
 			// stream is gone, so a dial still in flight must
 			// stop — EXCEPT when the stream reached the
-			// normal end of its data plane (established,
-			// both FINs, buffer drained, never aborted):
+			// normal end of its data plane (establishment
+			// complete by its role's record, both FINs,
+			// buffer drained, never aborted):
 			// that removal is bookkeeping for a relay that
 			// may still be writing its last-read bytes to
 			// the destination, and cancelling would close
@@ -2770,9 +2832,10 @@ func (s *Session) shutdown() {
 				// Forwarding survival at teardown goes
 				// through the one predicate the
 				// handler-context bridge also uses (see
-				// teardownPreservesForwarding): an
-				// established stream whose clean chain is
-				// provable — gracefully drained, or a
+				// teardownPreservesForwarding): a stream
+				// whose establishment completed (by its
+				// own role's record) and whose clean chain
+				// is provable — gracefully drained, or a
 				// natural EOF with both directions
 				// FIN-closed and the stream never reset —
 				// keeps its handler context and is not
@@ -2780,7 +2843,11 @@ func (s *Session) shutdown() {
 				// writing data it already read from the
 				// stream to the destination, and cancelling
 				// here closes that connection mid-write
-				// and silently truncates the tail (rework
+				// and silently truncates the tail (for an
+				// outgoing stream the same non-abort is
+				// what lets the application drain a fully
+				// buffered download past the session's
+				// end — rework round 6, NEW-P0-3; rework
 				// round 4, P0-1: at reuse rotation this
 				// fired on the server session's EOF
 				// teardown while the relay was still
