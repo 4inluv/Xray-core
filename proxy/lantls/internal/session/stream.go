@@ -497,7 +497,9 @@ func (s *Session) writeLoop() {
 			s.counters.AddBytesSent(uint64(len(frame.Payload)))
 
 		case protocol.CmdUDP:
-			s.counters.AddUDPPayloadBytesSent(uint64(len(frame.Payload)))
+			// Business bytes only: the encoded address header is
+			// protocol overhead, not datagram payload.
+			s.counters.AddUDPPayloadBytesSent(uint64(udpDatagramLen(frame.Payload)))
 
 		case protocol.CmdWaste:
 			s.counters.IncPaddingFramesSent()

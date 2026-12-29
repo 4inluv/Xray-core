@@ -45,6 +45,8 @@ func (m *UDPManager) enqueueServerDatagram(frame *protocol.Frame) error {
 	if frame == nil || frame.Command != protocol.CmdUDP || frame.StreamID == protocol.ControlStreamID {
 		return ErrUDPInvalidFrame
 	}
+	// A payload that fails to decode is a protocol error, not a
+	// drop: it is returned uncounted (see udpDropReasonFor).
 	target, data, err := DecodeUDPDatagram(frame.Payload)
 	if err != nil {
 		return err
@@ -95,9 +97,11 @@ func (m *UDPManager) enqueueServerDatagram(frame *protocol.Frame) error {
 		case time.Since(m.session.createdAt) >= m.session.maxLifetime:
 			m.session.counters.IncUDPDatagramDroppedReason(metrics.UDPDropSessionClosing, metrics.UDPDropRequest)
 			return nil
-		case !m.claimInboundLocked(id):
-			m.session.counters.IncUDPDatagramDroppedReason(metrics.UDPDropAssociationLimit, metrics.UDPDropRequest)
-			return nil
+		case true:
+			if reason, ok := m.claimInboundLocked(id); !ok {
+				m.session.counters.IncUDPDatagramDroppedReason(reason, metrics.UDPDropRequest)
+				return nil
+			}
 		}
 	}
 	if m.dispatch == nil {
@@ -150,7 +154,7 @@ func (m *UDPManager) runUDPDispatch(id uint32, d *udpDispatch) {
 		}
 		clear(data)
 		if err != nil {
-			m.session.counters.IncUDPDatagramDroppedReason(metrics.UDPDropDialOrWriteError, metrics.UDPDropRequest)
+			m.session.counters.IncUDPDatagramDroppedReason(m.dispatchDropReason(err), metrics.UDPDropRequest)
 			// This should be impossible for a normal wire caller (the
 			// queue binds the target), but preserve protocol-error semantics.
 			if errors.Is(err, ErrUDPAddressMismatch) {
@@ -167,6 +171,21 @@ func (m *UDPManager) runUDPDispatch(id uint32, d *udpDispatch) {
 			m.session.counters.IncUDPDatagramsReceived()
 		}
 	}
+}
+
+// dispatchDropReason attributes a failed dispatch worker step. A
+// context error means the batch was cut short externally: the
+// manager context when the whole session is going away, otherwise
+// the per-dispatch context, which only the CLOSE seal cancels.
+// Every other failure shares the HandleFrame classification.
+func (m *UDPManager) dispatchDropReason(err error) metrics.UDPDropReason {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		if m.ctx.Err() != nil {
+			return metrics.UDPDropSessionClosing
+		}
+		return metrics.UDPDropAssociationRetiring
+	}
+	return udpDropReasonFor(err)
 }
 
 // finishUDPDispatchLocked accounts for abandoned queued datagrams and

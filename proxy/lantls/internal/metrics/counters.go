@@ -478,10 +478,10 @@ func (c *Counters) IncUDPDatagramDroppedReason(reason UDPDropReason, direction U
 	increment(&c.udpDatagramDrops[reason][direction])
 }
 
-// AddUDPPayloadBytesSent adds UDP payload bytes carried by sent
-// frames. Together with the TCP payload total it completes the
-// business-byte denominator that padding overhead is measured
-// against.
+// AddUDPPayloadBytesSent adds real UDP datagram bytes carried by
+// sent frames, excluding the encoded address header. Together with
+// the TCP payload total it completes the business-byte denominator
+// that padding overhead is measured against.
 func (c *Counters) AddUDPPayloadBytesSent(n uint64) {
 	if c == nil {
 		return

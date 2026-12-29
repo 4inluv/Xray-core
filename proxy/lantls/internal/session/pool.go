@@ -692,12 +692,12 @@ func (p *SessionPool) acquireSlot(ctx context.Context, class TrafficClass, udp b
 				p.mu.Unlock()
 				continue
 			}
-			// No speculative dial for a lone stream. Prepare one spare
-			// from the second concurrent slot, so the later streams of
-			// a burst find the spare registered (or at least dialing)
-			// instead of piling onto the first session; also grow when
-			// the chosen session cannot take further allocations.
-			if !udp && canCreate && used > 0 && (used >= 1 || !p.available(entry)) {
+			// Grow as soon as the chosen session already carries a
+			// stream: this stream is served immediately, and the
+			// spare is dialed in the background so the later streams
+			// of a burst find it registered (or at least dialing)
+			// instead of piling onto the first session.
+			if !udp && canCreate && used >= 1 {
 				p.growLocked()
 			}
 			p.mu.Unlock()
@@ -1139,6 +1139,15 @@ func (p *SessionPool) maintenanceLoop() {
 			p.mu.Lock()
 			p.prebuildReuseLocked()
 			p.mu.Unlock()
+			// Known overlap, accepted: prebuildReuseLocked and the
+			// prewarm refill below can both decide to dial around the
+			// same tick. Capacity stays safe because every dial is
+			// charged to p.creating under p.mu (growLocked inline,
+			// createSession before dialing), so MaxSessions cannot be
+			// exceeded; the worst case is one speculative session
+			// dialed slightly earlier than the refill alone would
+			// have dialed it. Pools that never enable prewarm (the
+			// Xray client) only ever take the prebuild path.
 			// Only pools explicitly warmed by the caller reconnect in the
 			// background. At most one new dial per tick, outside p.mu.
 			p.mu.Lock()

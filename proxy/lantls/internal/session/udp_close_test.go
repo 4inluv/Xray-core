@@ -76,7 +76,7 @@ func (f closeFixture) attach(t *testing.T, a *UDPAssociation, gate <-chan struct
 	t.Cleanup(func() { _ = other.Close() })
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if !m.claimInboundLocked(id) {
+	if _, ok := m.claimInboundLocked(id); !ok {
 		t.Fatalf("server could not claim %d", id)
 	}
 	m.associations[id] = &UDPAssociation{manager: m, streamID: id, target: a.target, conn: &closeGate{server, gate, failure}, lastActivity: time.Now()}
@@ -428,11 +428,12 @@ func TestUDPCloseBoundedControls(t *testing.T) {
 		}
 		m.mu.Lock()
 		m.maxAssociations = 1
-		ok := m.claimInboundLocked(127) && !m.claimInboundLocked(129) && !m.claimInboundLocked(3) && !m.claimInboundLocked(2)
+		claim := func(id uint32) bool { _, ok := m.claimInboundLocked(id); return ok }
+		ok := claim(127) && !claim(129) && !claim(3) && !claim(2)
 		m.releaseInboundLocked(127, false)
-		ok = ok && m.claimInboundLocked(127)
+		ok = ok && claim(127)
 		m.releaseInboundLocked(127, true)
-		ok = ok && !m.claimInboundLocked(127)
+		ok = ok && !claim(127)
 		m.mu.Unlock()
 		if !ok || len(s.udpStates) != 16 || s.TotalStreams() != 1 {
 			t.Fatal("generation, lifetime or association limit violated")

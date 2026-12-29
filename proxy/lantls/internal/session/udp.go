@@ -351,6 +351,8 @@ func (m *UDPManager) HandleFrame(
 	if m.role == udpRoleServer && m.session.udpCloseEnabled(udpRoleServer) {
 		return m.enqueueServerDatagram(frame)
 	}
+	// A payload that fails to decode is a protocol error, not a
+	// drop: it is returned uncounted (see udpDropReasonFor).
 	target, datagram, err := DecodeUDPDatagram(
 		frame.Payload,
 	)
@@ -378,6 +380,37 @@ func (m *UDPManager) HandleFrame(
 	return nil
 }
 
+// udpDropReasonFor maps a UDP handling failure to the single drop
+// reason it is accounted under. It is the only classification used
+// by both the direct HandleFrame path (countFrameDrop) and the
+// dispatch worker path (udpDispatchDropReason), so the mapping
+// cannot drift between them.
+//
+// Malformed frames are deliberately not classified here: a payload
+// that fails DecodeUDPDatagram is a protocol error, returned to the
+// session dispatcher (which may fail the session), and is never
+// counted as a per-datagram drop under any of the nine reasons.
+func udpDropReasonFor(err error) metrics.UDPDropReason {
+	switch {
+	case errors.Is(err, ErrUDPAddressMismatch), errors.Is(err, ErrUDPInvalidDatagram):
+		return metrics.UDPDropOversizedOrInvalid
+	case errors.Is(err, ErrSessionExpired), errors.Is(err, ErrSessionClosed),
+		errors.Is(err, ErrSessionReuseLimit), errors.Is(err, ErrUDPManagerClosed):
+		// A session that is closed, past its lifetime or out of
+		// reuse budget admits no new associations; the drop is
+		// attributed to the session closing for new work.
+		return metrics.UDPDropSessionClosing
+	case errors.Is(err, ErrSessionCapacity):
+		return metrics.UDPDropAssociationLimit
+	case errors.Is(err, ErrUDPAssociationNotFound), errors.Is(err, ErrUDPAssociationClosed):
+		return metrics.UDPDropAssociationRetiring
+	case errors.Is(err, ErrUDPQueueFull):
+		return metrics.UDPDropQueueFull
+	default:
+		return metrics.UDPDropDialOrWriteError
+	}
+}
+
 // countFrameDrop attributes a datagram dropped while handling an
 // incoming frame to a reason. Server managers were processing a
 // request toward the target; client managers were processing a
@@ -387,18 +420,7 @@ func (m *UDPManager) countFrameDrop(err error) {
 	if m.role == udpRoleClient {
 		direction = metrics.UDPDropReply
 	}
-	reason := metrics.UDPDropDialOrWriteError
-	switch {
-	case errors.Is(err, ErrUDPAddressMismatch):
-		reason = metrics.UDPDropOversizedOrInvalid
-	case errors.Is(err, ErrUDPManagerClosed):
-		reason = metrics.UDPDropSessionClosing
-	case errors.Is(err, ErrUDPAssociationNotFound), errors.Is(err, ErrUDPAssociationClosed):
-		reason = metrics.UDPDropAssociationRetiring
-	case errors.Is(err, ErrUDPQueueFull):
-		reason = metrics.UDPDropQueueFull
-	}
-	m.session.counters.IncUDPDatagramDroppedReason(reason, direction)
+	m.session.counters.IncUDPDatagramDroppedReason(udpDropReasonFor(err), direction)
 }
 
 // Called with m.mu held. Keep the session ceiling even when the
@@ -1200,6 +1222,18 @@ func EncodeUDPDatagram(
 	payload = append(payload, datagram...)
 
 	return payload, nil
+}
+
+// udpDatagramLen returns the length of the real datagram carried
+// by an encoded UDP payload, excluding the address header (7 bytes
+// for IPv4, 19 for IPv6, len(host)+4 for a domain). It returns 0
+// for a payload that is not a well-formed encoded datagram.
+func udpDatagramLen(payload []byte) int {
+	_, datagram, err := DecodeUDPDatagram(payload)
+	if err != nil {
+		return 0
+	}
+	return len(datagram)
 }
 
 // DecodeUDPDatagram decodes an address-prefixed UDP datagram.

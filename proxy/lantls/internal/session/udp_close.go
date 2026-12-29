@@ -6,6 +6,7 @@ import (
 	"net"
 	"time"
 
+	"github.com/xtls/xray-core/proxy/lantls/internal/metrics"
 	"github.com/xtls/xray-core/proxy/lantls/internal/protocol"
 )
 
@@ -165,29 +166,43 @@ func (s *Session) validUDPGenerationLocked(id uint32) bool {
 // Claim before starting DNS so concurrent TCP SYNs, UDP workers and
 // closing sockets cannot all acquire the same last slot. Lock order
 // remains manager -> session, never the reverse.
-func (m *UDPManager) claimInboundLocked(id uint32) bool {
+//
+// On failure the returned reason attributes the refusal to exactly
+// one drop category: a retired generation, an invalid generation
+// (even ID, beyond the negotiated reuse range, or owned by a TCP
+// stream), the association ceiling, or the session-level admission
+// failure mapped through udpDropReasonFor. The checks and the state
+// transition happen in the same order and under the same locks as
+// before; only the attribution is new.
+func (m *UDPManager) claimInboundLocked(id uint32) (metrics.UDPDropReason, bool) {
 	s := m.session
 	if !s.udpCloseEnabled(udpRoleServer) {
-		return true
+		return 0, true
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.validUDPGenerationLocked(id) || (m.maxAssociations > 0 && s.serverUDP >= m.maxAssociations) {
-		return false
-	}
 	state := s.udpStateLocked(id)
-	if state == udpActive || state == udpRetired {
-		return false
+	switch {
+	case state == udpRetired:
+		return metrics.UDPDropAssociationRetiring, false
+	case !s.validUDPGenerationLocked(id):
+		return metrics.UDPDropOversizedOrInvalid, false
+	case m.maxAssociations > 0 && s.serverUDP >= m.maxAssociations:
+		return metrics.UDPDropAssociationLimit, false
+	case state == udpActive:
+		// The generation is already claimed and its socket is being
+		// created or torn down elsewhere.
+		return metrics.UDPDropAssociationRetiring, false
 	}
 	if _, err := s.admissionLocked(); err != nil && !(err == ErrSessionReuseLimit && state == udpIdle) {
-		return false
+		return udpDropReasonFor(err), false
 	}
 	if state == udpUnknown {
 		s.totalStreams++
 	}
 	s.serverUDP++
 	s.setUDPStateLocked(id, udpActive)
-	return true
+	return 0, true
 }
 
 // A close for an unused ID is an idempotent no-op. ACK it without

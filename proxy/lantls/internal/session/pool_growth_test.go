@@ -141,7 +141,13 @@ func TestPoolPreservesCongestionIsolation(t *testing.T) {
 	out, _ := a.open(t)
 	writeBytes(t, out, 2048)
 	var calls atomic.Int32
-	p := lifecyclePool(t, 3, 8, func(context.Context) (*Session, error) {
+	// MaxSessions is pinned at 2 so this test verifies congestion
+	// isolation only: with a third slot the earlier growth trigger
+	// would legitimately start an asynchronous spare dial while the
+	// second stream is placed (covered by the growth tests above),
+	// and the factory here would hand back an already-registered
+	// session for that dial.
+	p := lifecyclePool(t, 2, 8, func(context.Context) (*Session, error) {
 		if calls.Add(1) == 1 {
 			return a.sender, nil
 		}
