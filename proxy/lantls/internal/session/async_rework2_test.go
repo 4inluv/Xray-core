@@ -662,19 +662,20 @@ func TestRejectedSetEvictionKeepsFreshEntries(t *testing.T) {
 	// Entries past the TTL are evictable: backdate everything
 	// except the fresh one, then insert past the bound. The
 	// backdating ages the rejection queue's records together
-	// with the map entries — since rework round 3 eviction
-	// consumes the queue in refusal order (bonus P1), the two
-	// must tell the same time story, exactly as production
-	// insertions write them.
+	// with the map entries — eviction consumes the queue in
+	// refusal order, so the two must tell the same time
+	// story, exactly as production insertions write them.
 	aged := time.Now().Add(-2 * rejectedStreamTTL)
 	for id := range sess.rejected {
 		if id != 4242 {
 			sess.rejected[id] = aged
 		}
 	}
-	for i := range sess.rejectedQueue {
-		if sess.rejectedQueue[i].id != 4242 {
-			sess.rejectedQueue[i].at = aged
+	for e := sess.rejectedQueue.Front(); e != nil; e = e.Next() {
+		record := e.Value.(rejectedRecord)
+		if record.id != 4242 {
+			record.at = aged
+			e.Value = record
 		}
 	}
 	before := len(sess.rejected)

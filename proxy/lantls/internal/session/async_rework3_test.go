@@ -132,12 +132,14 @@ func TestPendingCloseRSTEnqueueFailureTerminatesSession(t *testing.T) {
 }
 
 // TestRejectedQueueRefreshSurvivesEviction pins the refresh
-// guard of the round 3 ordered eviction (bonus P1): a stream
-// refused twice carries a stale queue record for its first
-// refusal; when that record reaches the front during
-// eviction, the fresh record must survive — only the exact
-// refusal time a queue record carries may drop the map
-// entry.
+// guard of the ordered eviction: a stream refused twice
+// keeps its record fresh. Since rework round 4 the refresh
+// updates the ID's single queue record in place (P1-2: the
+// round 3 design appended a record per refusal, so a stale
+// record existed and needed an exact-time guard; now there
+// is nothing stale to survive — the record IS the fresh
+// one). The eviction must still drop the expired prefix
+// around it and keep the refreshed entry.
 func TestRejectedQueueRefreshSurvivesEviction(t *testing.T) {
 	clientEnd, peerEnd := net.Pipe()
 	defer peerEnd.Close()
@@ -156,35 +158,42 @@ func TestRejectedQueueRefreshSurvivesEviction(t *testing.T) {
 	}
 	sess.noteRejectedLocked(777)
 
-	// Age everything except the refreshed 777 record: the
-	// map entry and its second queue record keep the current
-	// time; the first (stale) queue record for 777 ages with
-	// the rest.
+	// The refresh must not have created a second record:
+	// queue length equals the number of distinct live IDs.
+	if got := sess.rejectedQueue.Len(); got != len(sess.rejected) {
+		t.Fatalf("queue length = %d, want one record per live ID (%d)", got, len(sess.rejected))
+	}
+
+	// Age everything except the refreshed 777 record: its
+	// map entry and its single queue record keep the current
+	// time; everything else ages past the TTL.
 	aged := time.Now().Add(-2 * rejectedStreamTTL)
 	for id := range sess.rejected {
 		if id != 777 {
 			sess.rejected[id] = aged
 		}
 	}
-	freshAt := sess.rejected[777]
-	for i := range sess.rejectedQueue {
-		if sess.rejectedQueue[i].id == 777 && sess.rejectedQueue[i].at.Equal(freshAt) {
-			continue
+	for e := sess.rejectedQueue.Front(); e != nil; e = e.Next() {
+		record := e.Value.(rejectedRecord)
+		if record.id != 777 {
+			record.at = aged
+			e.Value = record
 		}
-		sess.rejectedQueue[i].at = aged
 	}
 
 	// One more insertion at the bound runs eviction: the
-	// stale 777 record reaches the front first, but the
 	// refreshed entry must survive it, and the expired
-	// entries behind it must be evicted.
+	// entries ahead of it must be evicted.
 	before := len(sess.rejected)
 	sess.noteRejectedLocked(400001)
 	if !sess.isRejectedLocked(777) {
-		t.Fatal("refreshed rejection was dropped by its stale queue record")
+		t.Fatal("refreshed rejection was dropped by eviction")
 	}
 	if len(sess.rejected) >= before {
 		t.Fatal("expired entries were not evicted by the ordered walk")
+	}
+	if got := sess.rejectedQueue.Len(); got != len(sess.rejected) {
+		t.Fatalf("queue length = %d after eviction, want %d (one record per live ID)", got, len(sess.rejected))
 	}
 }
 
