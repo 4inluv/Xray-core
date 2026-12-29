@@ -32,7 +32,7 @@ const (
 	// Default session parameters.
 	DefaultIdleTimeoutSeconds = 300
 	DefaultMaxLifetimeSeconds = 21600
-	DefaultReuseLimit         = 512
+	DefaultReuseLimit         = 2048
 
 	// Default heartbeat parameters.
 	DefaultHeartbeatMinSeconds = 30

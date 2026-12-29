@@ -48,10 +48,18 @@ type Counters struct {
 	udpDatagramsReceived atomic.Uint64
 	udpDatagramsSent     atomic.Uint64
 	udpDatagramsDropped  atomic.Uint64
+	udpDatagramDrops     [udpDropReasonCount][2]atomic.Uint64
+	udpPayloadBytesSent  atomic.Uint64
 
-	// Padding metrics.
-	paddingFramesSent atomic.Uint64
-	paddingBytesSent  atomic.Uint64
+	// Padding metrics. The idle/active split separates timer-driven
+	// chaff (idle) from data-triggered rounding (active); the legacy
+	// totals below remain the sum of both.
+	paddingFramesSent       atomic.Uint64
+	paddingBytesSent        atomic.Uint64
+	paddingIdleFramesSent   atomic.Uint64
+	paddingIdleBytesSent    atomic.Uint64
+	paddingActiveFramesSent atomic.Uint64
+	paddingActiveBytesSent  atomic.Uint64
 
 	// Heartbeat metrics.
 	heartbeatsSent     atomic.Uint64
@@ -103,15 +111,78 @@ type Snapshot struct {
 	UDPDatagramsReceived uint64 `json:"udp_datagrams_received"`
 	UDPDatagramsSent     uint64 `json:"udp_datagrams_sent"`
 	UDPDatagramsDropped  uint64 `json:"udp_datagrams_dropped"`
+	UDPPayloadBytesSent  uint64 `json:"udp_payload_bytes_sent"`
+
+	// Per-reason UDP drop attribution; only non-zero entries are
+	// emitted. Direction is "request" (toward the target) or
+	// "reply" (toward the client).
+	UDPDropCounts []DropCount `json:"udp_drop_counts,omitempty"`
 
 	// Padding metrics.
-	PaddingFramesSent uint64 `json:"padding_frames_sent"`
-	PaddingBytesSent  uint64 `json:"padding_bytes_sent"`
+	PaddingFramesSent       uint64 `json:"padding_frames_sent"`
+	PaddingBytesSent        uint64 `json:"padding_bytes_sent"`
+	PaddingIdleFramesSent   uint64 `json:"padding_idle_frames_sent"`
+	PaddingIdleBytesSent    uint64 `json:"padding_idle_bytes_sent"`
+	PaddingActiveFramesSent uint64 `json:"padding_active_frames_sent"`
+	PaddingActiveBytesSent  uint64 `json:"padding_active_bytes_sent"`
 
 	// Heartbeat metrics.
 	HeartbeatsSent     uint64 `json:"heartbeats_sent"`
 	HeartbeatsReceived uint64 `json:"heartbeats_received"`
 	HeartbeatFailures  uint64 `json:"heartbeat_failures"`
+}
+
+// UDPDropReason classifies why a UDP datagram was dropped.
+type UDPDropReason uint8
+
+const (
+	UDPDropQueueFull UDPDropReason = iota
+	UDPDropWorkersFull
+	UDPDropAssociationLimit
+	UDPDropSessionClosing
+	UDPDropAssociationRetiring
+	UDPDropDialOrWriteError
+	UDPDropBacklogDiscarded
+	UDPDropOversizedOrInvalid
+	UDPDropReplySendFailed
+
+	udpDropReasonCount
+)
+
+var udpDropReasonNames = [udpDropReasonCount]string{
+	UDPDropQueueFull:           "queue_full",
+	UDPDropWorkersFull:         "workers_full",
+	UDPDropAssociationLimit:    "association_limit",
+	UDPDropSessionClosing:      "session_expired_or_closing",
+	UDPDropAssociationRetiring: "association_retiring",
+	UDPDropDialOrWriteError:    "dial_or_write_error",
+	UDPDropBacklogDiscarded:    "backlog_discarded",
+	UDPDropOversizedOrInvalid:  "oversized_or_invalid",
+	UDPDropReplySendFailed:     "reply_send_failed",
+}
+
+// UDPDropDirection distinguishes datagrams travelling toward the
+// target (request) from datagrams travelling back to the client
+// (reply).
+type UDPDropDirection uint8
+
+const (
+	UDPDropRequest UDPDropDirection = iota
+	UDPDropReply
+
+	udpDropDirectionCount
+)
+
+var udpDropDirectionNames = [udpDropDirectionCount]string{
+	UDPDropRequest: "request",
+	UDPDropReply:   "reply",
+}
+
+// DropCount pairs a drop reason and direction with a cumulative count.
+type DropCount struct {
+	Reason    string `json:"reason"`
+	Direction string `json:"direction"`
+	Count     uint64 `json:"count"`
 }
 
 // maxInt64 is the maximum representable signed 64-bit integer.
@@ -392,6 +463,51 @@ func (c *Counters) IncUDPDatagramsDropped() {
 	increment(&c.udpDatagramsDropped)
 }
 
+// IncUDPDatagramDroppedReason records a dropped UDP datagram under a
+// specific reason and direction, and also counts it toward the
+// aggregate dropped total.
+func (c *Counters) IncUDPDatagramDroppedReason(reason UDPDropReason, direction UDPDropDirection) {
+	if c == nil {
+		return
+	}
+	if reason >= udpDropReasonCount || direction >= udpDropDirectionCount {
+		return
+	}
+
+	increment(&c.udpDatagramsDropped)
+	increment(&c.udpDatagramDrops[reason][direction])
+}
+
+// AddUDPPayloadBytesSent adds UDP payload bytes carried by sent
+// frames. Together with the TCP payload total it completes the
+// business-byte denominator that padding overhead is measured
+// against.
+func (c *Counters) AddUDPPayloadBytesSent(n uint64) {
+	if c == nil {
+		return
+	}
+
+	addCounter(&c.udpPayloadBytesSent, n)
+}
+
+// udpDropCounts returns the non-zero per-reason drop counts ordered
+// by reason, then direction.
+func (c *Counters) udpDropCounts() []DropCount {
+	var out []DropCount
+	for reason := UDPDropReason(0); reason < udpDropReasonCount; reason++ {
+		for direction := UDPDropDirection(0); direction < udpDropDirectionCount; direction++ {
+			if n := c.udpDatagramDrops[reason][direction].Load(); n > 0 {
+				out = append(out, DropCount{
+					Reason:    udpDropReasonNames[reason],
+					Direction: udpDropDirectionNames[direction],
+					Count:     n,
+				})
+			}
+		}
+	}
+	return out
+}
+
 // IncPaddingFramesSent records an outgoing Waste frame.
 func (c *Counters) IncPaddingFramesSent() {
 	if c == nil {
@@ -409,6 +525,43 @@ func (c *Counters) AddPaddingBytesSent(n uint64) {
 	}
 
 	addCounter(&c.paddingBytesSent, n)
+}
+
+// IncPaddingIdleFramesSent records an outgoing timer-driven chaff frame.
+func (c *Counters) IncPaddingIdleFramesSent() {
+	if c == nil {
+		return
+	}
+
+	increment(&c.paddingIdleFramesSent)
+}
+
+// AddPaddingIdleBytesSent adds transmitted chaff payload bytes.
+func (c *Counters) AddPaddingIdleBytesSent(n uint64) {
+	if c == nil {
+		return
+	}
+
+	addCounter(&c.paddingIdleBytesSent, n)
+}
+
+// IncPaddingActiveFramesSent records an outgoing Waste frame produced
+// by data-triggered rounding.
+func (c *Counters) IncPaddingActiveFramesSent() {
+	if c == nil {
+		return
+	}
+
+	increment(&c.paddingActiveFramesSent)
+}
+
+// AddPaddingActiveBytesSent adds transmitted rounding payload bytes.
+func (c *Counters) AddPaddingActiveBytesSent(n uint64) {
+	if c == nil {
+		return
+	}
+
+	addCounter(&c.paddingActiveBytesSent, n)
 }
 
 // IncHeartbeatsSent records an outgoing heartbeat request.
@@ -478,9 +631,15 @@ func (c *Counters) Snapshot() Snapshot {
 		UDPDatagramsReceived: c.udpDatagramsReceived.Load(),
 		UDPDatagramsSent:     c.udpDatagramsSent.Load(),
 		UDPDatagramsDropped:  c.udpDatagramsDropped.Load(),
+		UDPPayloadBytesSent:  c.udpPayloadBytesSent.Load(),
+		UDPDropCounts:        c.udpDropCounts(),
 
-		PaddingFramesSent: c.paddingFramesSent.Load(),
-		PaddingBytesSent:  c.paddingBytesSent.Load(),
+		PaddingFramesSent:       c.paddingFramesSent.Load(),
+		PaddingBytesSent:        c.paddingBytesSent.Load(),
+		PaddingIdleFramesSent:   c.paddingIdleFramesSent.Load(),
+		PaddingIdleBytesSent:    c.paddingIdleBytesSent.Load(),
+		PaddingActiveFramesSent: c.paddingActiveFramesSent.Load(),
+		PaddingActiveBytesSent:  c.paddingActiveBytesSent.Load(),
 
 		HeartbeatsSent:     c.heartbeatsSent.Load(),
 		HeartbeatsReceived: c.heartbeatsReceived.Load(),

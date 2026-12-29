@@ -481,7 +481,7 @@ func (s *Session) writeLoop() {
 	var timer *time.Timer
 	var tick <-chan time.Time
 	if s.options.sustained != nil {
-		timer = time.NewTimer(jitteredIdle(s.options.idleMin, s.options.idleMax))
+		timer = time.NewTimer(chaffInterval(0, s.options.idleMin, s.options.idleMax))
 		tick = timer.C
 		defer timer.Stop()
 	}
@@ -495,6 +495,9 @@ func (s *Session) writeLoop() {
 		switch frame.Command {
 		case protocol.CmdPSH:
 			s.counters.AddBytesSent(uint64(len(frame.Payload)))
+
+		case protocol.CmdUDP:
+			s.counters.AddUDPPayloadBytesSent(uint64(len(frame.Payload)))
 
 		case protocol.CmdWaste:
 			s.counters.IncPaddingFramesSent()
@@ -511,11 +514,20 @@ func (s *Session) writeLoop() {
 		s.lastFlushOK.Store(time.Now().UnixNano())
 		return true
 	}
-	writeWaste := func(frames []*protocol.Frame) bool {
+	writeWaste := func(frames []*protocol.Frame, idle bool) bool {
 		for _, f := range frames {
 			if err := write(f); err != nil {
 				s.fail(fmt.Errorf("write padding: %w", err))
 				return false
+			}
+			// The aggregate padding counters are updated by write;
+			// the idle/active split is only known at this call site.
+			if idle {
+				s.counters.IncPaddingIdleFramesSent()
+				s.counters.AddPaddingIdleBytesSent(uint64(len(f.Payload)))
+			} else {
+				s.counters.IncPaddingActiveFramesSent()
+				s.counters.AddPaddingActiveBytesSent(uint64(len(f.Payload)))
 			}
 		}
 		return true
@@ -540,12 +552,13 @@ func (s *Session) writeLoop() {
 			case <-wake:
 				continue
 			case <-tick:
-				if !s.queue.hasPending() && time.Since(time.Unix(0, s.lastRealActivity.Load())) >= s.options.idleMin {
-					if !writeWaste(s.options.sustained.chaff(s.options.chaffSize, s.maxFrameSize)) || !flush() {
+				idleFor := time.Since(time.Unix(0, s.lastRealActivity.Load()))
+				if !s.queue.hasPending() && idleFor >= s.options.idleMin {
+					if !writeWaste(s.options.sustained.chaff(s.options.chaffSize, s.maxFrameSize), true) || !flush() {
 						return
 					}
 				}
-				timer.Reset(jitteredIdle(s.options.idleMin, s.options.idleMax))
+				timer.Reset(chaffInterval(idleFor, s.options.idleMin, s.options.idleMax))
 				continue
 			}
 		}
@@ -560,7 +573,7 @@ func (s *Session) writeLoop() {
 			if frame.IsDataFrame() {
 				pad.credit(len(frame.Payload))
 				if size, err := FrameWireSize(frame.StreamID, len(frame.Payload)); err == nil {
-					if !writeWaste(pad.pad(size, s.maxFrameSize)) {
+					if !writeWaste(pad.pad(size, s.maxFrameSize), false) {
 						return
 					}
 				}
@@ -568,7 +581,7 @@ func (s *Session) writeLoop() {
 		} else if ps := s.padding.Load(); ps != nil {
 			if size, err := FrameWireSize(frame.StreamID, len(frame.Payload)); err == nil {
 				if waste, _, _, err := ps.PadApplicationPacket(size, min(s.maxFrameSize, MaxPaddingSize)); err == nil {
-					if !writeWaste(waste) {
+					if !writeWaste(waste, false) {
 						return
 					}
 				}

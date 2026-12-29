@@ -30,6 +30,18 @@ func (s *Session) admissionLocked() (int, error) {
 	return used, nil
 }
 
+// reuseBudget reports the session's negotiated cumulative stream
+// budget and how much of it has been consumed. ok is false for a
+// closed or draining session, whose remaining budget is unusable.
+func (s *Session) reuseBudget() (limit, used int, ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.draining.Load() {
+		return 0, 0, false
+	}
+	return s.reuseLimit, s.totalStreams, true
+}
+
 // A pool reservation is consumed exactly once, even on failure. The caller
 // registers the TCP or UDP stream before releasing Session.mu. A SYN waiting
 // for its reply is already a stream and no longer a reservation.

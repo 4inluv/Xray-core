@@ -15,7 +15,7 @@ import (
 const (
 	DefaultIdleTimeoutSeconds uint32 = 300
 	DefaultMaxStreams         uint32 = 64
-	DefaultReuseLimit         uint32 = 512
+	DefaultReuseLimit         uint32 = 2048
 
 	MaxIdleTimeoutSeconds uint32 = 86400
 	MaxNegotiatedStreams  uint32 = 4096

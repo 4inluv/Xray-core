@@ -44,7 +44,7 @@ func TestPoolTCPReuseDuringSlowGrowth(t *testing.T) {
 			readBytes(t, in, 8)
 			synctest.Wait()
 			expected := int32(1)
-			if i >= 3 {
+			if i >= 2 {
 				expected = 2
 			}
 			if calls.Load() != expected || p.CreatingCount() != int(expected-1) || p.TotalReservationCount() != 0 {
@@ -163,4 +163,70 @@ func TestPoolPreservesCongestionIsolation(t *testing.T) {
 	if calls.Load() != 2 {
 		t.Fatal("unneeded expansion")
 	}
+}
+
+func TestPoolPrebuildReuseBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, b := makePair(t, 1024, 4096), makePair(t, 1024, 4096)
+		var calls atomic.Int32
+		p := lifecyclePool(t, 4, 8, func(context.Context) (*Session, error) {
+			if calls.Add(1) == 1 {
+				return a.sender, nil
+			}
+			return b.sender, nil
+		})
+		if err := p.Warmup(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		prebuild := func() {
+			p.mu.Lock()
+			p.prebuildReuseLocked()
+			p.mu.Unlock()
+			synctest.Wait()
+		}
+		// Ample budget everywhere: no speculative dial.
+		prebuild()
+		if calls.Load() != 1 || p.Count() != 1 {
+			t.Fatalf("prebuilt with ample budget: dials=%d count=%d", calls.Load(), p.Count())
+		}
+		// Remaining budget at the reserve threshold (64/8 = 8 left):
+		// a replacement is dialed, while the busy session is left
+		// fully intact to finish its streams.
+		a.sender.mu.Lock()
+		a.sender.reuseLimit = 64
+		a.sender.totalStreams = 64 - 8
+		a.sender.mu.Unlock()
+		prebuild()
+		if calls.Load() != 2 || p.Count() != 2 {
+			t.Fatalf("no prebuild at reserve threshold: dials=%d count=%d", calls.Load(), p.Count())
+		}
+		if !a.sender.Healthy() || stopped(a.sender.Done()) {
+			t.Fatal("prebuild disturbed the busy session")
+		}
+	})
+}
+
+func TestPoolPrebuildSkipsFullPool(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := makePair(t, 1024, 4096)
+		var calls atomic.Int32
+		p := lifecyclePool(t, 1, 8, func(context.Context) (*Session, error) {
+			calls.Add(1)
+			return a.sender, nil
+		})
+		if err := p.Warmup(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		a.sender.mu.Lock()
+		a.sender.reuseLimit = 64
+		a.sender.totalStreams = 64
+		a.sender.mu.Unlock()
+		p.mu.Lock()
+		p.prebuildReuseLocked()
+		p.mu.Unlock()
+		synctest.Wait()
+		if calls.Load() != 1 || p.Count() != 1 {
+			t.Fatalf("prebuild dialed into a full pool: dials=%d count=%d", calls.Load(), p.Count())
+		}
+	})
 }

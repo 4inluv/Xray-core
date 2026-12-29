@@ -63,3 +63,34 @@ func jitteredIdle(lo, hi time.Duration) time.Duration {
 	}
 	return lo + time.Duration(rand.Int64N(int64(hi-lo)+1))
 }
+
+const (
+	// paddingIdleDownshiftAfter is the continuous-idle duration at
+	// which sustained chaff starts backing off. Real traffic resets
+	// the idle clock, so the base rate returns immediately when the
+	// session becomes active again; only the timer-driven chaff rate
+	// changes, never the data-triggered rounding.
+	paddingIdleDownshiftAfter = 60 * time.Second
+
+	// paddingIdleDownshiftStep2 is the continuous-idle duration at
+	// which chaff backs off to its slowest tier.
+	paddingIdleDownshiftStep2 = 5 * paddingIdleDownshiftAfter
+
+	// paddingIdleIntervalMax caps the scaled chaff interval.
+	paddingIdleIntervalMax = 5 * time.Minute
+)
+
+// chaffInterval scales the configured idle interval by how long the
+// session has been continuously idle: the base rate below
+// paddingIdleDownshiftAfter, 4x up to paddingIdleDownshiftStep2 and
+// 16x beyond it, capped at paddingIdleIntervalMax.
+func chaffInterval(idleFor, lo, hi time.Duration) time.Duration {
+	multiplier := time.Duration(1)
+	switch {
+	case idleFor >= paddingIdleDownshiftStep2:
+		multiplier = 16
+	case idleFor >= paddingIdleDownshiftAfter:
+		multiplier = 4
+	}
+	return min(jitteredIdle(lo*multiplier, hi*multiplier), paddingIdleIntervalMax)
+}

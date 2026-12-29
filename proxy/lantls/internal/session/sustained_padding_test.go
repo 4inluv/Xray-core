@@ -93,3 +93,24 @@ func TestSustainedWriterProducesDataPaddingAndIdleChaff(t *testing.T) {
 		t.Fatal("unexpected chaff size")
 	}
 }
+
+func TestChaffIntervalDownshift(t *testing.T) {
+	lo, hi := 8*time.Second, 20*time.Second
+	for _, tc := range []struct {
+		idleFor  time.Duration
+		min, max time.Duration
+	}{
+		{0, lo, hi},
+		{paddingIdleDownshiftAfter - time.Second, lo, hi},
+		{paddingIdleDownshiftAfter, 4 * lo, 4 * hi},
+		{paddingIdleDownshiftStep2 - time.Second, 4 * lo, 4 * hi},
+		{paddingIdleDownshiftStep2, 16 * lo, paddingIdleIntervalMax},
+		{time.Hour, 16 * lo, paddingIdleIntervalMax},
+	} {
+		for i := 0; i < 32; i++ {
+			if got := chaffInterval(tc.idleFor, lo, hi); got < tc.min || got > tc.max {
+				t.Fatalf("idleFor=%v: interval %v outside [%v, %v]", tc.idleFor, got, tc.min, tc.max)
+			}
+		}
+	}
+}

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/proxy/lantls/internal/egress"
+	"github.com/xtls/xray-core/proxy/lantls/internal/metrics"
 	"github.com/xtls/xray-core/proxy/lantls/internal/protocol"
 )
 
@@ -359,7 +360,7 @@ func (m *UDPManager) HandleFrame(
 
 	if m.role == udpRoleServer {
 		if m.oversized(len(datagram)) {
-			m.session.counters.IncUDPDatagramsDropped()
+			m.session.counters.IncUDPDatagramDroppedReason(metrics.UDPDropOversizedOrInvalid, metrics.UDPDropRequest)
 			return nil
 		}
 		err = m.handleServerDatagram(frame.StreamID, target, datagram)
@@ -367,7 +368,7 @@ func (m *UDPManager) HandleFrame(
 		err = m.handleClientDatagram(frame.StreamID, target, datagram)
 	}
 	if err != nil {
-		m.session.counters.IncUDPDatagramsDropped()
+		m.countFrameDrop(err)
 		if errors.Is(err, ErrUDPAddressMismatch) {
 			return err
 		}
@@ -375,6 +376,29 @@ func (m *UDPManager) HandleFrame(
 	}
 	m.session.counters.IncUDPDatagramsReceived()
 	return nil
+}
+
+// countFrameDrop attributes a datagram dropped while handling an
+// incoming frame to a reason. Server managers were processing a
+// request toward the target; client managers were processing a
+// reply toward the local application.
+func (m *UDPManager) countFrameDrop(err error) {
+	direction := metrics.UDPDropRequest
+	if m.role == udpRoleClient {
+		direction = metrics.UDPDropReply
+	}
+	reason := metrics.UDPDropDialOrWriteError
+	switch {
+	case errors.Is(err, ErrUDPAddressMismatch):
+		reason = metrics.UDPDropOversizedOrInvalid
+	case errors.Is(err, ErrUDPManagerClosed):
+		reason = metrics.UDPDropSessionClosing
+	case errors.Is(err, ErrUDPAssociationNotFound), errors.Is(err, ErrUDPAssociationClosed):
+		reason = metrics.UDPDropAssociationRetiring
+	case errors.Is(err, ErrUDPQueueFull):
+		reason = metrics.UDPDropQueueFull
+	}
+	m.session.counters.IncUDPDatagramDroppedReason(reason, direction)
 }
 
 // Called with m.mu held. Keep the session ceiling even when the
@@ -632,7 +656,7 @@ func (a *UDPAssociation) serverReadLoop() {
 		}
 
 		if n <= 0 || n > MaxUDPDatagramSize || a.manager.oversized(n) {
-			a.manager.session.counters.IncUDPDatagramsDropped()
+			a.manager.session.counters.IncUDPDatagramDroppedReason(metrics.UDPDropOversizedOrInvalid, metrics.UDPDropReply)
 			continue
 		}
 
@@ -656,7 +680,7 @@ func (a *UDPAssociation) serverReadLoop() {
 		// A reply blocked behind a full TLS queue must also be woken
 		// when this individual socket is swept or replaced.
 		if err := a.manager.session.sendFrameUntil(a.manager.ctx, a.manager.associationDone(a), frame); err != nil {
-			a.manager.session.counters.IncUDPDatagramsDropped()
+			a.manager.session.counters.IncUDPDatagramDroppedReason(metrics.UDPDropReplySendFailed, metrics.UDPDropReply)
 			return
 		}
 

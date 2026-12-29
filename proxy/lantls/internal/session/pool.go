@@ -21,6 +21,13 @@ const (
 	DefaultPoolIdleTimeout      = 300 * time.Second
 	DefaultPoolCheckInterval    = 5 * time.Second
 	DefaultPoolWaitInterval     = 200 * time.Millisecond
+
+	// reusePrebuildDivisor sets the pre-build reserve threshold: when
+	// every pooled session has at most reuseLimit/divisor streams of
+	// its negotiated reuse budget left, maintenance speculatively
+	// dials one replacement so new streams are not forced into a
+	// synchronous dial at the moment the budget runs out.
+	reusePrebuildDivisor = 8
 )
 
 var (
@@ -685,10 +692,12 @@ func (p *SessionPool) acquireSlot(ctx context.Context, class TrafficClass, udp b
 				p.mu.Unlock()
 				continue
 			}
-			// No speculative dial for a lone stream or a lightly loaded pair.
-			// Prepare one spare from the third concurrent slot, or when a pair
-			// consumes the last available slot on a small negotiated session.
-			if !udp && canCreate && used > 0 && (used >= 2 || !p.available(entry)) {
+			// No speculative dial for a lone stream. Prepare one spare
+			// from the second concurrent slot, so the later streams of
+			// a burst find the spare registered (or at least dialing)
+			// instead of piling onto the first session; also grow when
+			// the chosen session cannot take further allocations.
+			if !udp && canCreate && used > 0 && (used >= 1 || !p.available(entry)) {
 				p.growLocked()
 			}
 			p.mu.Unlock()
@@ -1080,6 +1089,37 @@ func (p *SessionPool) Prune() int {
 	return n
 }
 
+// prebuildReuseLocked speculatively dials one replacement session
+// when every pooled session is close to exhausting its negotiated
+// stream-reuse budget and the pool still has a free slot. It never
+// retires or drains the busy sessions themselves: they keep serving
+// their existing streams and leave through the normal idle prune.
+// Caller holds p.mu.
+func (p *SessionPool) prebuildReuseLocked() {
+	if p.closed || p.creating != 0 ||
+		len(p.entries) == 0 || len(p.entries) >= p.cfg.MaxSessions {
+		return
+	}
+	usable := false
+	for _, entry := range p.entries {
+		limit, used, ok := entry.session.reuseBudget()
+		if !ok {
+			continue
+		}
+		usable = true
+		reserve := max(limit/reusePrebuildDivisor, 1)
+		if limit-used > reserve {
+			// At least one session still has ample budget; new
+			// streams can land there, so a spare is not needed yet.
+			return
+		}
+	}
+	if !usable {
+		return
+	}
+	p.growLocked()
+}
+
 // maintenanceLoop periodically checks session health and idle state.
 func (p *SessionPool) maintenanceLoop() {
 	defer p.wg.Done()
@@ -1096,6 +1136,9 @@ func (p *SessionPool) maintenanceLoop() {
 
 		case <-ticker.C:
 			p.Prune()
+			p.mu.Lock()
+			p.prebuildReuseLocked()
+			p.mu.Unlock()
 			// Only pools explicitly warmed by the caller reconnect in the
 			// background. At most one new dial per tick, outside p.mu.
 			p.mu.Lock()

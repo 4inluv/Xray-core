@@ -1,6 +1,7 @@
 package metrics
 
 import (
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -110,7 +111,7 @@ func TestCountersSnapshot(t *testing.T) {
 		HeartbeatFailures:  1,
 	}
 
-	if got != want {
+	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("unexpected snapshot:\ngot:   %+v\nwant: %+v", got, want)
 	}
 }
@@ -149,15 +150,21 @@ func TestCountersNilReceiver(t *testing.T) {
 	c.IncUDPDatagramsReceived()
 	c.IncUDPDatagramsSent()
 	c.IncUDPDatagramsDropped()
+	c.IncUDPDatagramDroppedReason(UDPDropQueueFull, UDPDropRequest)
+	c.AddUDPPayloadBytesSent(100)
 
 	c.IncPaddingFramesSent()
 	c.AddPaddingBytesSent(100)
+	c.IncPaddingIdleFramesSent()
+	c.AddPaddingIdleBytesSent(100)
+	c.IncPaddingActiveFramesSent()
+	c.AddPaddingActiveBytesSent(100)
 
 	c.IncHeartbeatsSent()
 	c.IncHeartbeatsReceived()
 	c.IncHeartbeatFailures()
 
-	if got := c.Snapshot(); got != (Snapshot{}) {
+	if got := c.Snapshot(); !reflect.DeepEqual(got, Snapshot{}) {
 		t.Fatalf("nil receiver returned non-zero snapshot: %+v", got)
 	}
 }
@@ -429,5 +436,41 @@ func TestAddZeroBytes(t *testing.T) {
 
 	if got.PaddingBytesSent != 0 {
 		t.Errorf("padding bytes sent: got %d, want 0", got.PaddingBytesSent)
+	}
+}
+
+func TestCountersUDPDropReasonsAndPaddingSplit(t *testing.T) {
+	var c Counters
+
+	c.IncUDPDatagramDroppedReason(UDPDropQueueFull, UDPDropRequest)
+	c.IncUDPDatagramDroppedReason(UDPDropQueueFull, UDPDropRequest)
+	c.IncUDPDatagramDroppedReason(UDPDropReplySendFailed, UDPDropReply)
+	c.IncUDPDatagramDroppedReason(udpDropReasonCount, UDPDropRequest) // out of range: ignored
+
+	c.IncPaddingFramesSent()
+	c.AddPaddingBytesSent(64)
+	c.IncPaddingIdleFramesSent()
+	c.AddPaddingIdleBytesSent(64)
+	c.IncPaddingActiveFramesSent()
+	c.AddPaddingActiveBytesSent(128)
+	c.AddUDPPayloadBytesSent(1000)
+
+	snap := c.Snapshot()
+	if snap.UDPDatagramsDropped != 3 {
+		t.Fatalf("aggregate dropped = %d, want 3", snap.UDPDatagramsDropped)
+	}
+	want := []DropCount{
+		{Reason: "queue_full", Direction: "request", Count: 2},
+		{Reason: "reply_send_failed", Direction: "reply", Count: 1},
+	}
+	if !reflect.DeepEqual(snap.UDPDropCounts, want) {
+		t.Fatalf("drop counts = %+v, want %+v", snap.UDPDropCounts, want)
+	}
+	if snap.PaddingIdleFramesSent != 1 || snap.PaddingIdleBytesSent != 64 ||
+		snap.PaddingActiveFramesSent != 1 || snap.PaddingActiveBytesSent != 128 {
+		t.Fatalf("padding split = %+v", snap)
+	}
+	if snap.UDPPayloadBytesSent != 1000 {
+		t.Fatalf("udp payload bytes = %d, want 1000", snap.UDPPayloadBytesSent)
 	}
 }

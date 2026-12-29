@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/xtls/xray-core/proxy/lantls/internal/metrics"
 	"github.com/xtls/xray-core/proxy/lantls/internal/protocol"
 )
 
@@ -49,43 +50,55 @@ func (m *UDPManager) enqueueServerDatagram(frame *protocol.Frame) error {
 		return err
 	}
 	if m.oversized(len(data)) {
-		m.session.counters.IncUDPDatagramsDropped()
+		m.session.counters.IncUDPDatagramDroppedReason(metrics.UDPDropOversizedOrInvalid, metrics.UDPDropRequest)
 		return nil
 	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed || m.ctx.Err() != nil || m.drained != nil {
-		m.session.counters.IncUDPDatagramsDropped()
+		m.session.counters.IncUDPDatagramDroppedReason(metrics.UDPDropSessionClosing, metrics.UDPDropRequest)
 		return nil
 	}
 	id := frame.StreamID
 	d := m.dispatch[id]
 	if m.retiring[id] != nil || m.closeErrors[id] || (d != nil && !d.closeAt.IsZero()) {
-		m.session.counters.IncUDPDatagramsDropped()
+		m.session.counters.IncUDPDatagramDroppedReason(metrics.UDPDropAssociationRetiring, metrics.UDPDropRequest)
 		return nil
 	}
 	assoc := m.associations[id]
 	if assoc != nil && !sameUDPAddress(assoc.target, target) {
-		m.session.counters.IncUDPDatagramsDropped()
+		m.session.counters.IncUDPDatagramDroppedReason(metrics.UDPDropOversizedOrInvalid, metrics.UDPDropRequest)
 		return ErrUDPAddressMismatch
 	}
 	if d != nil {
 		if !sameUDPAddress(d.target, target) {
-			m.session.counters.IncUDPDatagramsDropped()
+			m.session.counters.IncUDPDatagramDroppedReason(metrics.UDPDropOversizedOrInvalid, metrics.UDPDropRequest)
 			return ErrUDPAddressMismatch
 		}
 		if len(d.queue) == maxUDPDispatchQueue {
-			m.session.counters.IncUDPDatagramsDropped()
+			m.session.counters.IncUDPDatagramDroppedReason(metrics.UDPDropQueueFull, metrics.UDPDropRequest)
 			return nil
 		}
 		d.queue = append(d.queue, append([]byte(nil), data...))
 		return nil
 	}
-	if len(m.dispatch) >= maxUDPDispatchWorkers ||
-		(assoc == nil && (m.atAssociationLimit() || time.Since(m.session.createdAt) >= m.session.maxLifetime || !m.claimInboundLocked(id))) {
-		m.session.counters.IncUDPDatagramsDropped()
+	if len(m.dispatch) >= maxUDPDispatchWorkers {
+		m.session.counters.IncUDPDatagramDroppedReason(metrics.UDPDropWorkersFull, metrics.UDPDropRequest)
 		return nil
+	}
+	if assoc == nil {
+		switch {
+		case m.atAssociationLimit():
+			m.session.counters.IncUDPDatagramDroppedReason(metrics.UDPDropAssociationLimit, metrics.UDPDropRequest)
+			return nil
+		case time.Since(m.session.createdAt) >= m.session.maxLifetime:
+			m.session.counters.IncUDPDatagramDroppedReason(metrics.UDPDropSessionClosing, metrics.UDPDropRequest)
+			return nil
+		case !m.claimInboundLocked(id):
+			m.session.counters.IncUDPDatagramDroppedReason(metrics.UDPDropAssociationLimit, metrics.UDPDropRequest)
+			return nil
+		}
 	}
 	if m.dispatch == nil {
 		m.dispatch = make(map[uint32]*udpDispatch)
@@ -137,7 +150,7 @@ func (m *UDPManager) runUDPDispatch(id uint32, d *udpDispatch) {
 		}
 		clear(data)
 		if err != nil {
-			m.session.counters.IncUDPDatagramsDropped()
+			m.session.counters.IncUDPDatagramDroppedReason(metrics.UDPDropDialOrWriteError, metrics.UDPDropRequest)
 			// This should be impossible for a normal wire caller (the
 			// queue binds the target), but preserve protocol-error semantics.
 			if errors.Is(err, ErrUDPAddressMismatch) {
@@ -161,7 +174,7 @@ func (m *UDPManager) runUDPDispatch(id uint32, d *udpDispatch) {
 func (m *UDPManager) finishUDPDispatchLocked(id uint32, d *udpDispatch) {
 	for _, data := range d.queue {
 		clear(data)
-		m.session.counters.IncUDPDatagramsDropped()
+		m.session.counters.IncUDPDatagramDroppedReason(metrics.UDPDropBacklogDiscarded, metrics.UDPDropRequest)
 	}
 	d.queue = nil
 	delete(m.dispatch, id)
