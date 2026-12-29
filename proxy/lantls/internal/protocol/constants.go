@@ -70,6 +70,14 @@ const (
 	// logical commands never changes an existing wire byte.
 	CmdUDPClose    Command = 0x0D
 	CmdUDPCloseAck Command = 0x0E
+
+	// Second-phase stream-open confirmation for two-phase
+	// (async) stream establishment. Sent by the accepting side
+	// exactly once per async stream, after the destination
+	// connection is established. Only ever sent when the session
+	// negotiated async open in the SETTINGS exchange, so peers
+	// that predate it never receive it.
+	CmdStreamConnected Command = 0x0F
 )
 
 // IsValid reports whether a command number is defined.
@@ -90,6 +98,7 @@ func (c Command) IsValid() bool {
 		CmdUDP,
 		CmdUDPClose,
 		CmdUDPCloseAck,
+		CmdStreamConnected,
 		CmdWindowUpdate:
 		return true
 	default:
@@ -125,6 +134,7 @@ func (c Command) IsStreamCommand() bool {
 		CmdUDP,
 		CmdUDPClose,
 		CmdUDPCloseAck,
+		CmdStreamConnected,
 		CmdWindowUpdate:
 		return true
 	default:
@@ -146,7 +156,8 @@ func (c Command) RequiresStreamID() bool {
 		CmdRST,
 		CmdUDP,
 		CmdUDPClose,
-		CmdUDPCloseAck:
+		CmdUDPCloseAck,
+		CmdStreamConnected:
 		return true
 	default:
 		return false
@@ -185,6 +196,8 @@ func (c Command) String() string {
 		return "UDP_CLOSE"
 	case CmdUDPCloseAck:
 		return "UDP_CLOSE_ACK"
+	case CmdStreamConnected:
+		return "CONNECTED"
 	case CmdWindowUpdate:
 		return "WINDOW_UPDATE"
 	default:

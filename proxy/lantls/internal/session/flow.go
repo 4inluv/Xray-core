@@ -2,10 +2,15 @@ package session
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 
 	"github.com/xtls/xray-core/proxy/lantls/internal/protocol"
+)
+
+var errProvisionalNoV2 = errors.New(
+	"provisional session: server does not advertise V2 settings",
 )
 
 // flowState owns both directional session counters and each Stream's credit
@@ -270,6 +275,26 @@ func (s *Session) applyServerSettings(frame *protocol.Frame) error {
 	if stopped(s.settingsConfirm) || (settings.UDPClose && !s.udpCloseOffered) {
 		return ErrInvalidServerSettings
 	}
+	if s.provisionalSettings && settings.V2 == nil {
+		// A provisional (cold-start) session enabled flow
+		// control from conservative defaults, but this server
+		// never advertises V2 parameters and will never send
+		// WINDOW_UPDATEs, so the session would stall once the
+		// provisional credit is spent. Record the authoritative
+		// settings and confirm them, so the negotiation cache
+		// keeps them, then fail the session: the pool redials
+		// and the synchronous path rebuilds the session in
+		// legacy flow mode. This is the one session-level
+		// fallback of cold-start Settings pipelining.
+		if s.onServerSettings != nil {
+			s.onServerSettings(settings)
+		}
+		s.confirmOnce.Do(func() {
+			close(s.settingsConfirm)
+		})
+		return errProvisionalNoV2
+	}
+	s.asyncOpen.Store(settings.AsyncOpen)
 	s.mu.Lock()
 	if settings.UDPClose {
 		s.udpCloseRole.Store(uint32(udpRoleClient))

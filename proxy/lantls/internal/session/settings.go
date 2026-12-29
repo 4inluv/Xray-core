@@ -24,12 +24,27 @@ const (
 	MaxClientNameLength = 64
 	MaxSettingsPayload  = 4096
 
+	// Provisional flow-control windows for a cold-start
+	// optimistic session (no negotiation cache): deliberately
+	// far below what any real server advertises, so the first
+	// flight (a SYN and the first application bytes, ~KB) fits
+	// easily while the client can never overrun the server's
+	// true receive credit before the correction arrives. The
+	// correction replaces them by delta, like a cached value.
+	provisionalStreamWindow  = 64 << 10
+	provisionalSessionWindow = 256 << 10
+
 	MinimumProtocolVersion byte = 1
 	legacySettingsVersion  byte = 2
 	// Version 3 offers UDP_CLOSE + ACK in the existing max_version field.
 	// The two-step compatibility path deliberately advertises version 2.
-	udpCloseVersion        byte = 3
-	CurrentProtocolVersion byte = udpCloseVersion
+	udpCloseVersion byte = 3
+	// Version 4 offers two-phase (async) stream establishment in
+	// the same max_version field: the server may answer a SYN
+	// with SYNACK Accepted and confirm the destination
+	// connection later with CmdStreamConnected.
+	asyncOpenVersion       byte = 4
+	CurrentProtocolVersion byte = asyncOpenVersion
 )
 
 var (
@@ -76,6 +91,13 @@ type ServerSettings struct {
 	ReuseLimit uint32 `json:"reuse_limit"`
 
 	UDPClose bool `json:"udp_close,omitempty"`
+
+	// AsyncOpen confirms two-phase stream establishment for
+	// this session. Like UDPClose it is only ever set when the
+	// client offered the corresponding protocol version (and
+	// V2 parameters) in its initial Settings; false is omitted
+	// from the wire, so older clients never see the field.
+	AsyncOpen bool `json:"async_open,omitempty"`
 
 	V2 *V2Settings `json:"v2,omitempty"`
 }
@@ -428,6 +450,12 @@ func NegotiateServerSettings(
 	// explicitly offering version 3 in its initial V2 exchange may see
 	// the new confirmation field. False is omitted from the wire.
 	configured.UDPClose = configured.UDPClose && client.MaxVersion >= udpCloseVersion &&
+		client.V2 != nil && configured.V2 != nil
+	// Async open follows the same rule at version 4: the client's
+	// max_version is the offer (no new client field exists), and
+	// the capability additionally requires the V2 flow-control
+	// exchange, because early data is bounded by its credit.
+	configured.AsyncOpen = configured.AsyncOpen && client.MaxVersion >= asyncOpenVersion &&
 		client.V2 != nil && configured.V2 != nil
 	if client.MaxVersion < 2 {
 		configured.V2 = nil

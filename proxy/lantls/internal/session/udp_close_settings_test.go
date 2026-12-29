@@ -239,6 +239,17 @@ func TestUDPCloseTLSContinuousTCP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A cold dial starts from provisional parameters (settings
+	// pipelining); the authoritative values land with the
+	// server settings correction, which closes the confirmation
+	// channel after applying them.
+	if s.settingsConfirm != nil {
+		select {
+		case <-s.settingsConfirm:
+		case <-time.After(5 * time.Second):
+			t.Fatal("settings confirmation did not arrive")
+		}
+	}
 	if !s.udpCloseEnabled(udpRoleClient) || s.maxStreams != 2 {
 		t.Fatal("wrong negotiated session")
 	}

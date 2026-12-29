@@ -88,6 +88,14 @@ type Client struct {
 	negoMu     sync.Mutex
 	negoCache  *ServerSettings
 	negoLegacy bool
+	// negoColdFailed remembers that a provisional (cache-less)
+	// optimistic dial died before the server's correction
+	// arrived. The next dial then negotiates synchronously,
+	// which authoritatively records either the real settings
+	// or the legacy mark (both clear this flag), instead of
+	// retrying the optimistic cold start in a loop against a
+	// server that rejects it.
+	negoColdFailed bool
 }
 
 // loadPrivateKey loads an Ed25519 private key from PKCS#8 PEM.
@@ -743,8 +751,9 @@ func runServerSession(
 	}
 
 	configured := ServerSettings{
-		UDPClose: s.cfg.UDP.Enabled,
-		V2:       advertiseV2(s.cfg.Protocol, s.cfg.Padding),
+		UDPClose:  s.cfg.UDP.Enabled,
+		AsyncOpen: true,
+		V2:        advertiseV2(s.cfg.Protocol, s.cfg.Padding),
 		IdleTimeoutSeconds: uint32(
 			s.cfg.Session.IdleTimeoutSeconds,
 		),
@@ -850,6 +859,7 @@ func runServerSession(
 	if negotiated.UDPClose {
 		sess.udpCloseRole.Store(uint32(udpRoleServer))
 	}
+	sess.asyncOpen.Store(negotiated.AsyncOpen)
 	sess.SetCounters(s.counters)
 	sess.ctx = egress.WithPolicy(sess.ctx, s.cfg.EgressAllow, s.counters)
 
@@ -1224,6 +1234,7 @@ func (c *Client) recordNegotiation(settings ServerSettings) {
 	stored := settings
 	c.negoCache = &stored
 	c.negoLegacy = false
+	c.negoColdFailed = false
 }
 
 // recordLegacyServer remembers that the server rejected (or
@@ -1237,6 +1248,48 @@ func (c *Client) recordLegacyServer() {
 	defer c.negoMu.Unlock()
 
 	c.negoLegacy = true
+	c.negoColdFailed = false
+}
+
+// coldOptimisticFailed reports whether the previous
+// provisional dial died before its correction arrived.
+func (c *Client) coldOptimisticFailed() bool {
+	c.negoMu.Lock()
+	defer c.negoMu.Unlock()
+
+	return c.negoColdFailed
+}
+
+// markColdOptimisticFailed records the pre-correction death
+// of a provisional session (see negoColdFailed).
+func (c *Client) markColdOptimisticFailed() {
+	c.negoMu.Lock()
+	defer c.negoMu.Unlock()
+
+	c.negoColdFailed = true
+}
+
+// provisionalServerSettings builds the conservative stand-in
+// for the server's authoritative settings used by a cold-start
+// optimistic dial: protocol defaults for the session limits,
+// and flow-control windows far below any real advertisement
+// (see the constants in settings.go). Capabilities that must
+// be confirmed by the correction (UDP_CLOSE, async open) are
+// never inherited from the provisional values.
+func provisionalServerSettings(cfg *config.ClientConfig) ServerSettings {
+	local := advertiseV2(cfg.Protocol, cfg.Padding)
+
+	return ServerSettings{
+		IdleTimeoutSeconds: DefaultIdleTimeoutSeconds,
+		MaxStreams:         DefaultMaxStreams,
+		ReuseLimit:         DefaultReuseLimit,
+		V2: &V2Settings{
+			StreamWindow:  provisionalStreamWindow,
+			SessionWindow: provisionalSessionWindow,
+			MaxFrameSize:  protocol.DefaultMaxFrameSize,
+			PaddingMode:   local.PaddingMode,
+		},
+	}
 }
 
 // invalidateNegotiationCache drops the cached authoritative
@@ -1268,12 +1321,21 @@ func (c *Client) invalidateNegotiationCache() {
 //     same flight. The server's authoritative settings arrive
 //     as a correction frame and are applied by the session
 //     before any SYNACK can be processed.
-//   - Without a cache, the client still advertises V2 in the
-//     first Settings but waits for the server's reply
-//     (single-flight synchronous). A server that predates this
-//     rejects V2 in the initial Settings and drops the
-//     connection; that failure is detected here and retried
-//     once with the legacy two-step.
+//   - Without a cache, the session is created optimistically
+//     from conservative provisional settings (see
+//     provisionalServerSettings), so the first Settings and
+//     the first SYN still share one flight and cold start
+//     pays no synchronous negotiation round trip. If that
+//     provisional session dies before the correction arrives,
+//     the next dial negotiates synchronously (which detects
+//     a legacy server authoritatively), so a server that
+//     rejects the optimistic first flight costs one failed
+//     dial per process, not a loop.
+//   - The synchronous single-flight path remains as the
+//     fallback detector: it waits for the server's reply, and
+//     a rejection there (a pre-v3 server drops the connection
+//     instead of replying) is retried once with the legacy
+//     two-step.
 //   - A server known to be legacy is dialed with the two-step
 //     directly.
 func (c *Client) dialSession(
@@ -1284,7 +1346,11 @@ func (c *Client) dialSession(
 	cached, legacy := c.negotiationSnapshot()
 
 	if !legacy && cached != nil && cached.V2 != nil {
-		return c.dialSessionOptimistic(ctx, codec, maxFrame, *cached)
+		return c.dialSessionOptimistic(ctx, codec, maxFrame, *cached, false)
+	}
+
+	if !legacy && cached == nil && !c.coldOptimisticFailed() {
+		return c.dialSessionOptimistic(ctx, codec, maxFrame, provisionalServerSettings(c.cfg), true)
 	}
 
 	if !legacy {
@@ -1472,6 +1538,11 @@ func (c *Client) dialSessionSync(
 		stop()
 		return nil, false, fmt.Errorf("%w: unsolicited UDP_CLOSE", ErrInvalidServerSettings)
 	}
+	if serverSettings.AsyncOpen && first.MaxVersion < asyncOpenVersion {
+		_ = conn.Close()
+		stop()
+		return nil, false, fmt.Errorf("%w: unsolicited async open", ErrInvalidServerSettings)
+	}
 	if !singleFlight {
 		// Legacy two-step: the server's reply carried its V2
 		// parameters; confirm ours in a second Settings before
@@ -1531,6 +1602,7 @@ func (c *Client) dialSessionSync(
 	if serverSettings.UDPClose {
 		sess.udpCloseRole.Store(uint32(udpRoleClient))
 	}
+	sess.asyncOpen.Store(serverSettings.AsyncOpen)
 	c.recordNegotiation(serverSettings)
 
 	attachSessionControllers(sess, 0)
@@ -1559,6 +1631,7 @@ func (c *Client) dialSessionOptimistic(
 	codec *protocol.CommandCodec,
 	maxFrame int,
 	cached ServerSettings,
+	provisional bool,
 ) (*Session, error) {
 	conn, stop, err := c.connectAuthenticated(ctx, codec)
 	if err != nil {
@@ -1616,6 +1689,13 @@ func (c *Client) dialSessionOptimistic(
 	// Never inherit UDP_CLOSE from the cache. This transport must
 	// independently confirm the offer before the first UDP allocation.
 	sess.udpCloseOffered = true
+	// Async open may be inherited from a real negotiation
+	// cache: the peer re-negotiates per session and only ever
+	// answers Accepted when it enabled the capability for
+	// this session, so acting on it pre-correction is safe.
+	// The provisional settings never carry it.
+	sess.asyncOpen.Store(cached.AsyncOpen)
+	sess.provisionalSettings = provisional
 	sess.settingsConfirm = make(chan struct{})
 	sess.onServerSettings = func(settings ServerSettings) {
 		c.recordNegotiation(settings)
@@ -1651,7 +1731,17 @@ func (c *Client) watchOptimisticSession(sess *Session) {
 		select {
 		case <-sess.settingsConfirm:
 		default:
-			c.invalidateNegotiationCache()
+			if sess.provisionalSettings {
+				// A provisional session has no cache to
+				// invalidate; instead, force the next dial
+				// onto the synchronous path so a server
+				// that rejects the optimistic cold start
+				// is detected authoritatively instead of
+				// being retried optimistically forever.
+				c.markColdOptimisticFailed()
+			} else {
+				c.invalidateNegotiationCache()
+			}
 		}
 	}
 }

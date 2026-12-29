@@ -17,6 +17,14 @@ const (
 	SYNACKStatusOK       uint8 = 0
 	SYNACKStatusFailed   uint8 = 1
 	SYNACKStatusRejected uint8 = 2
+	// SYNACKStatusAccepted is the first phase of two-phase
+	// (async) stream establishment: the accepting side has
+	// admitted the stream and is establishing the destination
+	// connection in the background. The opener may already
+	// send data; the outcome arrives as CmdStreamConnected
+	// (success) or CmdRST (failure). Only sent when the
+	// session negotiated async open.
+	SYNACKStatusAccepted uint8 = 3
 )
 
 var (
@@ -43,6 +51,7 @@ func DefaultSettings() Settings {
 		MaxDatagramSize: 1200,
 		UDPEnabled:      true,
 	}
+
 }
 
 // Validate validates session settings.
@@ -192,7 +201,8 @@ func NewSYNACK(streamID uint32, status uint8) (*Frame, error) {
 		return nil, ErrInvalidStreamID
 	}
 
-	if status > SYNACKStatusRejected {
+	if status > SYNACKStatusAccepted {
+
 		return nil, ErrInvalidStatus
 	}
 
@@ -213,11 +223,42 @@ func ParseSYNACK(frame *Frame) (uint8, error) {
 
 	status := frame.Payload[0]
 
-	if status > SYNACKStatusRejected {
+	if status > SYNACKStatusAccepted {
 		return 0, ErrInvalidStatus
 	}
 
 	return status, nil
+}
+
+// NewStreamConnected creates the second-phase confirmation
+// frame of a two-phase (async) stream open: the accepting side
+// has established the destination connection.
+func NewStreamConnected(streamID uint32) (*Frame, error) {
+	if streamID == ControlStreamID ||
+		streamID > MaxStreamID {
+		return nil, ErrInvalidStreamID
+	}
+
+	return &Frame{
+		Command:  CmdStreamConnected,
+		StreamID: streamID,
+	}, nil
+}
+
+// ParseStreamConnected validates a stream-connected frame.
+func ParseStreamConnected(frame *Frame) error {
+	if frame == nil ||
+		frame.Command != CmdStreamConnected ||
+		len(frame.Payload) != 0 {
+		return ErrInvalidFrame
+	}
+
+	if frame.StreamID == ControlStreamID ||
+		frame.StreamID > MaxStreamID {
+		return ErrInvalidStreamID
+	}
+
+	return nil
 }
 
 // NewPSH creates a data transmission frame.
@@ -267,6 +308,7 @@ func NewRST(streamID uint32) (*Frame, error) {
 // NewSettingsFrame creates a SETTINGS frame.
 func NewSettingsFrame(settings Settings) (*Frame, error) {
 	payload, err := settings.MarshalBinary()
+
 	if err != nil {
 		return nil, err
 	}

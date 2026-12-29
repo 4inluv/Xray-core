@@ -25,6 +25,7 @@ var (
 	ErrSessionReuseLimit   = errors.New("session reuse limit reached")
 	ErrStreamClosed        = errors.New("stream is closed")
 	ErrStreamReset         = errors.New("stream was reset")
+	ErrAsyncPendingTimeout = errors.New("async stream open timed out")
 	ErrStreamAlreadyClosed = errors.New("stream write side is closed")
 	ErrStreamIDExhausted   = errors.New("stream ID space exhausted")
 	ErrIncomingRejected    = errors.New("incoming stream rejected")
@@ -33,6 +34,18 @@ var (
 const (
 	defaultWriteQueueSize = 256
 	sessionDrainGrace     = 30 * time.Second
+
+	// Two-phase (async) stream establishment bounds. A stream
+	// the accepting side has acknowledged with SYNACK Accepted
+	// but not yet confirmed with CmdStreamConnected is pending:
+	// at most defaultMaxAsyncPendingStreams of them may exist
+	// per session (further SYNs fall back to the synchronous
+	// path), and each must resolve within
+	// defaultAsyncPendingTimeout (the egress dial timeout is
+	// 10s; this leaves ample room for relay startup) or the
+	// stream is reset and its buffered early data discarded.
+	defaultMaxAsyncPendingStreams = 32
+	defaultAsyncPendingTimeout    = 30 * time.Second
 )
 
 // IncomingStreamHandler handles an incoming logical TCP stream.
@@ -41,6 +54,13 @@ const (
 // bidirectional copying before returning nil.
 //
 // It must not retain unbounded data in memory.
+//
+// On a session that negotiated two-phase (async) establishment
+// the opener is acknowledged (SYNACK Accepted) before the
+// handler runs; the handler contract is unchanged, only the
+// acknowledgment timing moves. A handler error then reaches
+// the opener as a stream reset instead of a SYNACK failure
+// status.
 type IncomingStreamHandler func(
 	context.Context,
 	*Stream,
@@ -107,6 +127,32 @@ type Session struct {
 	clientUDP int
 	udpIssued int // distinct client UDP IDs allocated on this transport
 
+	// asyncOpen records whether this session negotiated
+	// two-phase stream establishment. On the accepting side it
+	// gates sending SYNACK Accepted / CmdStreamConnected; on
+	// the opening side it is observational only — the opener
+	// keys its behavior off the SYNACK status it receives,
+	// which only an async-negotiated peer ever sends as
+	// Accepted. Set before launch, or by applyServerSettings
+	// on an optimistic client session.
+	asyncOpen atomic.Bool
+
+	// provisionalSettings marks a client session created from
+	// conservative provisional settings with no negotiation
+	// cache behind it (cold-start Settings pipelining). The
+	// correction path treats it specially when the server
+	// turns out not to advertise V2 parameters at all.
+	provisionalSettings bool
+
+	// Async open admission state, protected by mu: the number
+	// of streams currently between Accepted and Connected on
+	// this session (accepting side), and its bounds. The
+	// bounds are fields so tests can shrink them; production
+	// construction always installs the defaults above.
+	asyncPending        int
+	asyncPendingLimit   int
+	asyncPendingTimeout time.Duration
+
 	// Zero until this transport confirms UDP_CLOSE. The following maps,
 	// counters and generation state are protected by mu.
 	udpCloseOffered bool
@@ -157,6 +203,18 @@ type Stream struct {
 	recvNotify chan struct{}
 	ready      chan struct{}
 	readyOnce  sync.Once
+	// connected closes when stream establishment is fully
+	// confirmed: together with ready for a synchronous open,
+	// or on CmdStreamConnected for a two-phase (async) open,
+	// whose ready closes earlier, at SYNACK Accepted.
+	connected     chan struct{}
+	connectedOnce sync.Once
+	// asyncPending marks a stream the accepting side has
+	// acknowledged but not yet confirmed. pendingTimer is
+	// its establishment deadline. Both are guarded by the
+	// owning session's mu.
+	asyncPending bool
+	pendingTimer *time.Timer
 	// These counters are protected by session.flow.mu.
 	sendLeft, recvLeft, recvConsumed int
 
@@ -280,6 +338,9 @@ func newConfiguredSession(conn net.Conn, codec *protocol.CommandCodec, maxFrameS
 
 		streams: make(map[uint32]*Stream),
 		pending: make(map[uint32]chan synResult),
+
+		asyncPendingLimit:   defaultMaxAsyncPendingStreams,
+		asyncPendingTimeout: defaultAsyncPendingTimeout,
 
 		nextStreamID: 1,
 
@@ -701,6 +762,9 @@ func (s *Session) handleFrame(
 	case protocol.CmdSYNACK:
 		return s.handleSYNACK(frame)
 
+	case protocol.CmdStreamConnected:
+		return s.handleStreamConnected(frame)
+
 	case protocol.CmdPSH:
 		return s.handlePSH(frame)
 
@@ -775,6 +839,17 @@ func (s *Session) handleFrame(
 // OpenStream creates a new logical TCP stream.
 //
 // The operation waits for a matching SYNACK before returning.
+// On a session that negotiated two-phase (async) establishment
+// the SYNACK may carry the Accepted status: OpenStream then
+// returns as soon as the accepting side has admitted the
+// stream, the stream is immediately writable (early data,
+// bounded by the negotiated flow-control credit), and the
+// destination connection is confirmed asynchronously by
+// CmdStreamConnected — or fails asynchronously with a stream
+// reset if it cannot be established. Callers that need the
+// fully established state use Stream.WaitConnected. When the
+// peer does not negotiate async open, the SYNACK carries the
+// final status exactly as before.
 func (s *Session) OpenStream(
 	ctx context.Context,
 	destination protocol.Address,
@@ -846,16 +921,29 @@ func (s *Session) openStream(ctx context.Context, destination protocol.Address, 
 			return nil, result.err
 		}
 
-		if result.status != protocol.SYNACKStatusOK {
-			stream.abort(ErrIncomingRejected)
-			s.removeStream(streamID)
+		switch result.status {
+		case protocol.SYNACKStatusOK:
+			stream.markReady()
+			stream.markConnected()
+			return stream, nil
 
-			return nil, ErrIncomingRejected
-
+		case protocol.SYNACKStatusAccepted:
+			// Two-phase open, first phase complete. Only a
+			// peer that negotiated async open for this
+			// session ever sends Accepted, so no local
+			// capability check is needed here: a synchronous
+			// peer's SYNACK always carries a final status.
+			// The stream becomes writable now (early data);
+			// establishment completes in handleStreamConnected
+			// or fails with a stream reset.
+			stream.markReady()
+			return stream, nil
 		}
 
-		stream.markReady()
-		return stream, nil
+		stream.abort(ErrIncomingRejected)
+		s.removeStream(streamID)
+
+		return nil, ErrIncomingRejected
 
 	case <-ctx.Done():
 		_ = stream.Close()
@@ -872,7 +960,8 @@ func (s *Session) openStream(ctx context.Context, destination protocol.Address, 
 // newStream creates a logical stream with bounded receive buffering.
 func newStream(session *Session, id uint32) *Stream {
 	st := &Stream{id: id, session: session, recvNotify: make(chan struct{}), ready: make(chan struct{}),
-		done: make(chan struct{}), remoteEOF: make(chan struct{}), writeGate: make(chan struct{}, 1)}
+		connected: make(chan struct{}),
+		done:      make(chan struct{}), remoteEOF: make(chan struct{}), writeGate: make(chan struct{}, 1)}
 	st.writeGate <- struct{}{}
 	if session.flow.enabled {
 		st.sendLeft = session.peerSettings().StreamWindow
@@ -893,6 +982,44 @@ func (s *Session) peerSettings() *V2Settings {
 }
 
 func (st *Stream) markReady() { st.readyOnce.Do(func() { close(st.ready) }) }
+
+func (st *Stream) markConnected() {
+	st.connectedOnce.Do(func() { close(st.connected) })
+}
+
+// Connected reports whether stream establishment has been
+// fully confirmed. For a synchronous open it becomes true
+// when OpenStream returns; for a two-phase (async) open it
+// becomes true when the accepting side confirms the
+// destination connection, which may be after OpenStream has
+// already returned at the Accepted phase.
+func (st *Stream) Connected() bool {
+	if st == nil {
+		return false
+	}
+	return stopped(st.connected)
+}
+
+// WaitConnected blocks until stream establishment is fully
+// confirmed, the stream or session ends, or ctx is done.
+func (st *Stream) WaitConnected(ctx context.Context) error {
+	if st == nil {
+		return ErrStreamClosed
+	}
+	if ctx == nil {
+		return errors.New("stream context cannot be nil")
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-st.done:
+		return ErrStreamClosed
+	case <-st.session.done:
+		return ErrSessionClosed
+	case <-st.connected:
+		return nil
+	}
+}
 
 func (st *Stream) waitReady(ctx context.Context) error {
 	select {
@@ -989,7 +1116,44 @@ func (s *Session) handleIncomingSYN(
 	s.counters.IncStreamsOpened()
 	s.counters.AddActiveStreams(1)
 
+	// Two-phase admission: with async open negotiated and the
+	// pending budget not exhausted, the stream is acknowledged
+	// immediately and the handler completes the establishment
+	// in the background. Otherwise the stream takes the
+	// synchronous path below, exactly as before.
+	useAsync := false
+	if s.asyncOpen.Load() && s.asyncPending < s.asyncPendingLimit {
+		s.asyncPending++
+		stream.asyncPending = true
+		stream.pendingTimer = time.AfterFunc(
+			s.asyncPendingTimeout,
+			func() { s.expireAsyncPending(frame.StreamID) },
+		)
+		useAsync = true
+	}
+
 	s.mu.Unlock()
+
+	if useAsync {
+		accepted, err := protocol.NewSYNACK(
+			frame.StreamID,
+			protocol.SYNACKStatusAccepted,
+		)
+		if err != nil {
+			stream.abort(err)
+			s.removeStream(frame.StreamID)
+			return nil
+		}
+		if err := s.sendFrame(s.ctx, accepted); err != nil {
+			stream.abort(err)
+			s.removeStream(frame.StreamID)
+			return nil
+		}
+
+		go s.completeAsyncOpen(stream, handler, destination)
+
+		return nil
+	}
 
 	// The destination connection is established outside the
 	// session read loop so one slow dial cannot block other streams.
@@ -1037,10 +1201,110 @@ func (s *Session) handleIncomingSYN(
 			s.removeStream(frame.StreamID)
 		} else {
 			stream.markReady()
+			stream.markConnected()
 		}
 	}()
 
 	return nil
+}
+
+// completeAsyncOpen runs the incoming-stream handler for a
+// stream that has already been acknowledged with SYNACK
+// Accepted and reports the establishment outcome: a
+// CmdStreamConnected frame on success, a stream reset on
+// failure. The opener has already been told the stream is
+// admitted, so a destination that cannot be reached can no
+// longer be reported through a SYNACK status or a SOCKS reply
+// code; the reset is the only remaining signal, and no
+// automatic retry is attempted anywhere on this path (early
+// data may already have been written toward the target by an
+// overlapping implementation, so re-sending it blindly would
+// be unsafe).
+func (s *Session) completeAsyncOpen(
+	stream *Stream,
+	handler IncomingStreamHandler,
+	destination protocol.Address,
+) {
+	err := handler(
+		s.ctx,
+		stream,
+		destination,
+	)
+
+	if stopped(stream.done) {
+		return
+	}
+
+	if err != nil {
+		if reset, buildErr := protocol.NewRST(stream.id); buildErr == nil {
+			// Best effort: the abort below terminates the
+			// stream locally regardless of whether the
+			// reset reaches the opener.
+			_ = s.sendFrame(s.ctx, reset)
+		}
+		stream.abort(err)
+		s.removeStream(stream.id)
+		return
+	}
+
+	connected, buildErr := protocol.NewStreamConnected(stream.id)
+	if buildErr != nil {
+		stream.abort(buildErr)
+		s.removeStream(stream.id)
+		return
+	}
+
+	// Enqueue the confirmation before releasing the stream's
+	// writers: the confirmation must precede any data this
+	// side sends on the stream.
+	if sendErr := s.sendFrame(s.ctx, connected); sendErr != nil {
+		stream.abort(sendErr)
+		s.removeStream(stream.id)
+		return
+	}
+
+	s.finishAsyncPending(stream)
+	stream.markReady()
+	stream.markConnected()
+}
+
+// finishAsyncPending releases a stream's async establishment
+// slot after a successful confirmation.
+func (s *Session) finishAsyncPending(stream *Stream) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if stream.asyncPending {
+		stream.asyncPending = false
+		s.asyncPending--
+	}
+	if stream.pendingTimer != nil {
+		stream.pendingTimer.Stop()
+		stream.pendingTimer = nil
+	}
+}
+
+// expireAsyncPending resets a stream whose destination
+// connection was not established within the pending deadline.
+// Early data buffered for it is discarded with the stream; it
+// was never forwarded, because the handler only starts
+// relaying after a successful dial.
+func (s *Session) expireAsyncPending(id uint32) {
+	s.mu.Lock()
+	stream := s.streams[id]
+	pending := stream != nil && stream.asyncPending
+	s.mu.Unlock()
+
+	if !pending {
+		return
+	}
+
+	if reset, err := protocol.NewRST(id); err == nil {
+		_ = s.sendFrame(s.ctx, reset)
+	}
+
+	stream.abort(ErrAsyncPendingTimeout)
+	s.removeStream(id)
 }
 
 // handleSYNACK completes a pending stream-opening operation.
@@ -1076,6 +1340,38 @@ func (s *Session) handleSYNACK(
 	responseCh <- synResult{
 		status: status,
 	}
+
+	return nil
+}
+
+// handleStreamConnected completes the second phase of a
+// two-phase (async) stream open: the accepting side has
+// established the destination connection.
+func (s *Session) handleStreamConnected(
+	frame *protocol.Frame,
+) error {
+	if err := protocol.ParseStreamConnected(frame); err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	stream := s.streams[frame.StreamID]
+	_, retired := s.retired[frame.StreamID]
+	s.mu.Unlock()
+
+	if stream == nil {
+		if retired {
+			// The opener already gave up on the stream and
+			// reset it while the confirmation was in flight.
+			return nil
+		}
+		return fmt.Errorf(
+			"CONNECTED references unknown stream %d",
+			frame.StreamID,
+		)
+	}
+
+	stream.markConnected()
 
 	return nil
 }
@@ -1160,9 +1456,18 @@ func (s *Session) removeStream(id uint32) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if _, exists := s.streams[id]; exists {
+	if stream, exists := s.streams[id]; exists {
 		s.retired[id] = struct{}{}
 		s.notifyPoolLocked()
+
+		if stream != nil && stream.asyncPending {
+			stream.asyncPending = false
+			s.asyncPending--
+			if stream.pendingTimer != nil {
+				stream.pendingTimer.Stop()
+				stream.pendingTimer = nil
+			}
+		}
 
 		s.counters.IncStreamsClosed()
 		s.counters.AddActiveStreams(-1)
