@@ -105,6 +105,33 @@ type ProtocolConfig struct {
 	MaxSessions           int `json:"max_sessions"`
 	MaxBufferPerStream    int `json:"max_buffer_per_stream"`
 	MaxBufferPerSession   int `json:"max_buffer_per_session"`
+
+	// AsyncOpen and OptimisticOpen are the server-side
+	// capability switches for two-phase stream establishment
+	// and local optimistic open. They are tri-state pointers
+	// so an absent field keeps the deployed default (enabled,
+	// matching the behavior before the switches existed)
+	// while an explicit false closes the capability at
+	// negotiation time — the deployment/rollback gate for the
+	// async-open machinery (rework round 2). The two are
+	// independent: async may stay on with optimistic off.
+	// OptimisticOpen has no effect while AsyncOpen is off
+	// (negotiation never confirms it without async open).
+	AsyncOpen      *bool `json:"async_open,omitempty"`
+	OptimisticOpen *bool `json:"optimistic_open,omitempty"`
+}
+
+// AsyncOpenEnabled reports whether the server offers
+// two-phase stream establishment. Absent means enabled.
+func (c ProtocolConfig) AsyncOpenEnabled() bool {
+	return c.AsyncOpen == nil || *c.AsyncOpen
+}
+
+// OptimisticOpenEnabled reports whether the server confirms
+// local optimistic open. Absent means enabled; negotiation
+// still requires AsyncOpenEnabled as well.
+func (c ProtocolConfig) OptimisticOpenEnabled() bool {
+	return c.OptimisticOpen == nil || *c.OptimisticOpen
 }
 
 // SessionConfig contains server-side session parameters.

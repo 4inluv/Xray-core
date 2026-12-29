@@ -20,11 +20,30 @@ type policyKey struct{}
 type policy struct {
 	allow    []netip.Prefix
 	counters *metrics.Counters
+	// asyncDial marks a dial admitted on the two-phase
+	// (async open) establishment path. Only marked dials count
+	// toward the async_dials_active gauge; synchronous-fallback
+	// TCP dials and UDP association dials run unmarked (rework
+	// round 2: the gauge previously counted every egress dial,
+	// whatever path admitted it).
+	asyncDial bool
 }
 
 // WithPolicy scopes both transports to the authenticated server session.
 func WithPolicy(ctx context.Context, allow []netip.Prefix, counters *metrics.Counters) context.Context {
-	return context.WithValue(ctx, policyKey{}, policy{slices.Clone(allow), counters})
+	return context.WithValue(ctx, policyKey{}, policy{allow: slices.Clone(allow), counters: counters})
+}
+
+// MarkAsyncDial returns ctx with the egress policy's
+// async-dial mark set, preserving the policy installed by
+// WithPolicy. The session layer marks the handler context of
+// streams admitted on the two-phase path, so DialContext can
+// scope the async_dials_active gauge to dials that are
+// actually part of an async establishment.
+func MarkAsyncDial(ctx context.Context) context.Context {
+	p, _ := ctx.Value(policyKey{}).(policy)
+	p.asyncDial = true
+	return context.WithValue(ctx, policyKey{}, p)
 }
 
 var special = []netip.Prefix{
@@ -63,11 +82,16 @@ func (p policy) permits(ip netip.Addr) bool {
 
 // DialContext includes DNS and all address attempts in the same timeout.
 func DialContext(ctx context.Context, d *net.Dialer, network string, target protocol.Address) (net.Conn, error) {
-	// Count the dial for its whole lifetime so the summary can
-	// show how many establishments are actually in flight.
+	// Count the dial for its whole lifetime — but only when
+	// the admitting path marked it as an async establishment
+	// (see MarkAsyncDial): async_dials_active is the number of
+	// two-phase pending dials in flight, not a count of all
+	// egress dials.
 	p, _ := ctx.Value(policyKey{}).(policy)
-	p.counters.AddAsyncDials(1)
-	defer p.counters.AddAsyncDials(-1)
+	if p.asyncDial {
+		p.counters.AddAsyncDials(1)
+		defer p.counters.AddAsyncDials(-1)
+	}
 
 	ctx, cancel := context.WithTimeout(ctx, d.Timeout)
 	defer cancel()

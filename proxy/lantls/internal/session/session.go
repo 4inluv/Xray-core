@@ -88,13 +88,15 @@ type Client struct {
 	negoMu     sync.Mutex
 	negoCache  *ServerSettings
 	negoLegacy bool
-	// negoColdFailed remembers that a provisional (cache-less)
-	// optimistic dial died before the server's correction
-	// arrived. The next dial then negotiates synchronously,
-	// which authoritatively records either the real settings
-	// or the legacy mark (both clear this flag), instead of
-	// retrying the optimistic cold start in a loop against a
-	// server that rejects it.
+	// negoColdFailed remembers that an optimistic dial — a
+	// provisional (cache-less) one, or a cached one whose
+	// cache is dropped at the same moment — died before the
+	// server's correction arrived. The next dial then
+	// negotiates synchronously, which authoritatively records
+	// either the real settings or the legacy mark (both clear
+	// this flag), instead of retrying the optimistic start in
+	// a loop against a server that rejects it (rework round 2,
+	// P0-6).
 	negoColdFailed bool
 }
 
@@ -751,9 +753,20 @@ func runServerSession(
 	}
 
 	configured := ServerSettings{
-		UDPClose:       s.cfg.UDP.Enabled,
-		AsyncOpen:      true,
-		OptimisticOpen: true,
+		UDPClose: s.cfg.UDP.Enabled,
+		// The capability switches come from the server
+		// configuration (protocol.async_open /
+		// protocol.optimistic_open, both defaulting to
+		// enabled when absent); they were previously
+		// hardcoded on, which left deployment and rollback
+		// without a configuration gate (rework round 2).
+		AsyncOpen: s.cfg.Protocol.AsyncOpenEnabled(),
+		// Normalized at construction: optimistic open is
+		// meaningless (and a validation error) without async
+		// open beneath it, so an optimistic_open=true /
+		// async_open=false configuration must not fail every
+		// negotiation — it simply offers async off, both off.
+		OptimisticOpen: s.cfg.Protocol.OptimisticOpenEnabled() && s.cfg.Protocol.AsyncOpenEnabled(),
 		V2:             advertiseV2(s.cfg.Protocol, s.cfg.Padding),
 		IdleTimeoutSeconds: uint32(
 			s.cfg.Session.IdleTimeoutSeconds,
@@ -1298,9 +1311,12 @@ func provisionalServerSettings(cfg *config.ClientConfig) ServerSettings {
 // settings without marking the server legacy. It is used when
 // an optimistic session ends before the server's correction
 // frame is applied: that proves nothing about the server (a
-// short-lived client may simply close first), so the next dial
-// falls back to the synchronous single-flight negotiation, which
-// can authoritatively tell a current server from a legacy one.
+// short-lived client may simply close first). The caller (the
+// unconfirmed-death hook) also marks the cold-optimistic
+// failure, so the next dial falls back to the synchronous
+// single-flight probe — not to another optimistic dial —
+// which can authoritatively tell a current server from a
+// legacy one.
 func (c *Client) invalidateNegotiationCache() {
 	c.negoMu.Lock()
 	defer c.negoMu.Unlock()
@@ -1332,7 +1348,11 @@ func (c *Client) invalidateNegotiationCache() {
 //     the next dial negotiates synchronously (which detects
 //     a legacy server authoritatively), so a server that
 //     rejects the optimistic first flight costs one failed
-//     dial per process, not a loop.
+//     dial per process, not a loop. The same applies when a
+//     CACHED session dies unconfirmed: the cache is dropped
+//     and the cold-optimistic failure marked, so the next
+//     dial is the synchronous probe, never another optimistic
+//     dial (rework round 2, P0-6).
 //   - The synchronous single-flight path remains as the
 //     fallback detector: it waits for the server's reply, and
 //     a rejection there (a pre-v3 server drops the connection
@@ -1712,7 +1732,12 @@ func (c *Client) dialSessionOptimistic(
 	// cache: the peer re-negotiates per session and only ever
 	// answers Accepted when it enabled the capability for
 	// this session, so acting on it pre-correction is safe.
-	// The provisional settings never carry it.
+	// The provisional settings never carry it. Note the cache
+	// itself stores the FULL authoritative ServerSettings
+	// (see recordNegotiation); what is inherited is decided
+	// here, at consumption time, field by field — the cache
+	// does not store "only AsyncOpen" (rework round 2
+	// documentation correction).
 	sess.asyncOpen.Store(cached.AsyncOpen)
 	// Local optimistic open is NEVER inherited, not even from
 	// a real cache: sending data before any acknowledgement
@@ -1734,19 +1759,37 @@ func (c *Client) dialSessionOptimistic(
 	// forced onto the synchronous path so a server that
 	// rejects the optimistic cold start is detected
 	// authoritatively instead of being retried optimistically
-	// forever. A cached session drops its cache so the next
-	// dial negotiates synchronously, which can
-	// authoritatively detect a server that predates
-	// single-flight negotiation. The server is NOT marked
-	// legacy either way: an early close is not evidence of
-	// rejection — a short-lived client may simply close first
-	// (Fix B). Only the synchronous path may record the
-	// legacy mark.
+	// forever. A cached session drops its cache AND marks the
+	// cold-optimistic failure, so the next dial goes straight
+	// to the synchronous probe (not to another provisional
+	// optimistic dial), which can authoritatively detect a
+	// server that predates single-flight negotiation. The
+	// server is NOT marked legacy either way: an early close
+	// is not evidence of rejection — a short-lived client may
+	// simply close first (Fix B). Only the synchronous path
+	// may record the legacy mark.
 	sess.onNegoUnconfirmedDeath = func() {
 		if provisional {
 			c.markColdOptimisticFailed()
 		} else {
 			c.invalidateNegotiationCache()
+			// A cached session that dies unconfirmed must
+			// ALSO mark the cold-optimistic failure: dropping
+			// the cache alone routes the next dial to the
+			// provisional optimistic path (no cache + no
+			// failure mark), and the one after that to
+			// another provisional — the pool's redial budget
+			// is spent re-entering optimistic dials, and
+			// against an endpoint that refuses the
+			// single-flight flight outright the first request
+			// then fails outright instead of being rescued
+			// by the synchronous probe (rework round 2,
+			// P0-6; 小C's downgrade matrix reproduced the
+			// first-request failure 10/10). With both marks,
+			// the next dial goes straight to the synchronous
+			// probe, which is also the only path allowed to
+			// record the legacy mark.
+			c.markColdOptimisticFailed()
 		}
 	}
 

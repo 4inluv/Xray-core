@@ -416,8 +416,13 @@ func (c *Counters) AddAsyncHandlers(delta int64) {
 	adjustGauge(&c.asyncHandlersActive, delta)
 }
 
-// AddAsyncDials adjusts the gauge of egress dials currently in
-// flight.
+// AddAsyncDials adjusts the gauge of async-open establishment
+// dials currently in flight (DNS plus connection attempts),
+// across all sessions. Scope: only dials admitted on the
+// two-phase path count (the egress policy carries the mark —
+// see egress.MarkAsyncDial); synchronous-fallback and UDP
+// dials are deliberately excluded (rework round 2 gauge-scope
+// correction).
 func (c *Counters) AddAsyncDials(delta int64) {
 	if c == nil {
 		return

@@ -282,8 +282,17 @@ func (m *UDPManager) openClient(ctx context.Context, target protocol.Address, re
 		// negotiation (e.g. the authoritative settings carry
 		// no V2 and the session is being torn down for a
 		// legacy redial) must not admit a UDP allocation in
-		// the window before the teardown lands.
+		// the window before the teardown lands. The pool
+		// reservation is settled here like on every other
+		// exit path — exactly once (rework round 2, P1-4:
+		// this early return used to leak it, permanently
+		// charging the session's admission budget).
 		if s.negoState.Load() == negoFailed {
+			if reservation != nil {
+				s.mu.Lock()
+				reservation.releaseLocked()
+				s.mu.Unlock()
+			}
 			return nil, ErrSessionClosed
 		}
 	}

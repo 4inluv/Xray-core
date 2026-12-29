@@ -170,13 +170,23 @@ func (s *Session) consumeLocked(st *Stream, n int, force bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.buffered -= n
-	if st != nil && st.acceptPhase.Load() == asyncPhasePending {
-		// Bytes consumed while the stream is still pending
-		// leave the pending-buffered gauge here; whatever is
-		// still buffered at the terminal claim is released by
-		// releasePendingBuffered. The two never overlap: the
-		// claim flips the phase first.
-		s.counters.AddAsyncPendingBufferedBytes(int64(-n))
+	if st != nil && st.pendingBuffered > 0 {
+		// Bytes consumed while the stream's establishment is
+		// unresolved leave the pending-buffered gauge here,
+		// tracked by the stream's own pendingBuffered ledger
+		// (st.mu held, as consumeLocked requires). The ledger
+		// — not the accept phase — is the single source of
+		// truth: deliver adds to it under the same lock, and
+		// releasePendingBuffered settles whatever remains at
+		// the terminal transition, so the gauge returns to
+		// exactly zero on every path. The previous phase-keyed
+		// accounting leaked: bytes consumed after the phase
+		// flipped (by the relay the handler had started) were
+		// never subtracted, leaving a permanent residue
+		// (rework round 2, P1-3).
+		d := min(st.pendingBuffered, n)
+		st.pendingBuffered -= d
+		s.counters.AddAsyncPendingBufferedBytes(int64(-d))
 	}
 	if f.enabled {
 		f.recvConsumed += n
@@ -350,8 +360,18 @@ func (s *Session) applyServerSettings(frame *protocol.Frame) error {
 		s.failSettings()
 		return errOptimisticSettingsNoV2
 	}
-	s.asyncOpen.Store(settings.AsyncOpen)
-	s.optimisticOpen.Store(settings.OptimisticOpen)
+	// The capability flags are NOT published here. They are
+	// stored only at the very end of this function, after the
+	// frame ceiling, the sustained-padding state, the session
+	// limits and both flow windows have all been corrected, so
+	// a stream opened at any moment observes one consistent
+	// snapshot: either the pre-correction parameters with the
+	// capabilities still off, or the authoritative parameters
+	// with them on. Publishing async/optimistic open first let
+	// an opener size its first PSH frames from the cached
+	// windows — e.g. a 2048-byte frame against an authoritative
+	// 1024-byte stream window, a twofold credit overrun
+	// (rework round 2, P0-1).
 	if settings.V2 != nil {
 		// Converge the send-side frame ceiling on the
 		// authoritative advertisement: the provisional value
@@ -414,6 +434,15 @@ func (s *Session) applyServerSettings(frame *protocol.Frame) error {
 	if s.onServerSettings != nil {
 		s.onServerSettings(settings)
 	}
+
+	// Every correction is now applied: publish the negotiated
+	// capabilities and only then record the confirmed outcome.
+	// Until this point the session ran on the cached parameters
+	// with async/optimistic open still at their pre-correction
+	// values, and no stream could observe the new capabilities
+	// against the old windows (P0-1).
+	s.asyncOpen.Store(settings.AsyncOpen)
+	s.optimisticOpen.Store(settings.OptimisticOpen)
 
 	s.confirmSettings()
 

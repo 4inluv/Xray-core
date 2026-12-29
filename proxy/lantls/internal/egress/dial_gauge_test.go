@@ -12,20 +12,24 @@ import (
 	"github.com/xtls/xray-core/proxy/lantls/internal/protocol"
 )
 
-// TestDialGaugeSettlesAtZero verifies the egress dial gauge
-// is balanced: every dial — successful, refused, or expired —
-// returns it to zero. (Observing the gauge mid-flight needs a
-// target that stays silent without being instantly rejected,
-// which this sandbox's egress does not provide; the in-flight
-// reading is taken on the isolated US rig during the rework
-// precheck's slow-dial cells, against the production counters
-// path.)
+// TestDialGaugeSettlesAtZero verifies the async dial gauge
+// is balanced and correctly scoped (rework round 2): dials
+// marked as async establishments (MarkAsyncDial) move the
+// gauge and every one of them — successful, refused, or
+// expired — returns it to zero; unmarked dials (the
+// synchronous fallback and UDP paths) never touch it.
+// (Observing the gauge mid-flight needs a target that stays
+// silent without being instantly rejected, which this
+// sandbox's egress does not provide; the in-flight reading
+// is taken on the isolated US rig during the rework
+// precheck's slow-dial cells, against the production
+// counters path.)
 func TestDialGaugeSettlesAtZero(t *testing.T) {
 	counters := &metrics.Counters{}
-	ctx := WithPolicy(context.Background(), []netip.Prefix{
+	ctx := MarkAsyncDial(WithPolicy(context.Background(), []netip.Prefix{
 		netip.MustParsePrefix("0.0.0.0/0"),
 		netip.MustParsePrefix("::/0"),
-	}, counters)
+	}, counters))
 
 	// A listener that accepts and immediately closes: dials
 	// complete successfully.
@@ -76,5 +80,20 @@ func TestDialGaugeSettlesAtZero(t *testing.T) {
 
 	if got := counters.Snapshot().AsyncDialsActive; got != 0 {
 		t.Fatalf("dials gauge = %d after all dials ended, want 0", got)
+	}
+
+	// Unmarked dials must not move the gauge at all: it counts
+	// async pending dials only, not all egress dials.
+	plain := WithPolicy(context.Background(), []netip.Prefix{
+		netip.MustParsePrefix("0.0.0.0/0"),
+		netip.MustParsePrefix("::/0"),
+	}, counters)
+	conn, err := DialContext(plain, &net.Dialer{Timeout: 5 * time.Second}, "tcp4", protocol.Address{Host: "127.0.0.1", Port: port})
+	if err != nil {
+		t.Fatalf("unmarked dial: %v", err)
+	}
+	_ = conn.Close()
+	if got := counters.Snapshot().AsyncDialsActive; got != 0 {
+		t.Fatalf("dials gauge = %d after an unmarked dial, want 0 (async-only scope)", got)
 	}
 }

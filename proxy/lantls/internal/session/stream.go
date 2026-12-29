@@ -70,6 +70,17 @@ const (
 	// flowState.reserve); a non-cooperative opener remains
 	// bounded by the negotiated windows and the
 	// receive-buffer caps.
+	//
+	// Scope note (rework round 2 documentation correction):
+	// the 8MiB figure bounds ONLY the Accepted-phase data of
+	// the at most 32 async pending slots. It is not a bound
+	// on all unconfirmed data: streams in the LocalPending
+	// phase whose SYNs take the synchronous path on the
+	// accepting side (pending budget exhausted) also hold
+	// unconfirmed data against the same session credit,
+	// bounded per stream by the 64KiB optimistic hard cap
+	// (maxOptimisticUnconfirmedBytes) and in aggregate by
+	// the negotiated session window — a separate envelope.
 	defaultMaxAsyncPendingBufferedBytes = 256 << 10
 
 	// maxOptimisticUnconfirmedBytes caps how much data one
@@ -89,13 +100,23 @@ const (
 	// one eighth of the production session window.
 	maxOptimisticUnconfirmedBytes = 64 << 10
 
-	// maxRejectedStreamIDs bounds the accepting side's
-	// rejected-stream record (see Session.rejected). An
-	// optimistic opener's trailing data lands within
-	// milliseconds of the rejection; thousands of entries are
-	// far beyond any in-flight window, so clearing the set
-	// when it fills cannot strand real trailing frames.
+	// maxRejectedStreamIDs is the soft bound of the accepting
+	// side's rejected-stream record (see Session.rejected),
+	// and rejectedStreamTTL is the minimum retention of an
+	// entry. Eviction is time-and-capacity combined: an entry
+	// may only be dropped once it is older than the TTL — far
+	// beyond any plausible in-flight window for trailing
+	// data — and the set is NEVER cleared wholesale. The
+	// previous clear-on-full policy could forget a rejection
+	// whose trailing PSH was still in flight; that PSH then
+	// hit the unknown-stream path and failed the whole
+	// session (rework round 2, P1-1). If the set is at the
+	// bound with every entry still inside its TTL, it grows
+	// past the bound instead of forgetting a live rejection;
+	// growth is bounded by the SYN admission rate times the
+	// TTL, and admission itself is capped by maxStreams churn.
 	maxRejectedStreamIDs = 4096
+	rejectedStreamTTL    = 5 * time.Minute
 )
 
 // Accepting-side two-phase stream states (Stream.acceptPhase).
@@ -270,14 +291,16 @@ type Session struct {
 	optimisticOpen atomic.Bool
 
 	// rejected records stream IDs this side refused at SYN
-	// admission (accepting side), so trailing frames of an
-	// optimistic opener — above all PSH sent before the
-	// rejection could arrive — are discarded per-stream
-	// instead of failing the session as unknown-stream
-	// traffic. Guarded by mu; bounded by maxRejectedStreamIDs,
-	// beyond which the set is cleared (the oldest rejections'
-	// in-flight data has long landed by then).
-	rejected map[uint32]struct{}
+	// admission (accepting side), with the time of refusal,
+	// so trailing frames of an optimistic opener — above all
+	// PSH sent before the rejection could arrive — are
+	// discarded per-stream instead of failing the session as
+	// unknown-stream traffic. Guarded by mu; entries are
+	// evicted only past rejectedStreamTTL (see
+	// noteRejectedLocked) — never by wholesale clearing, so a
+	// record still inside the late-data window cannot be
+	// forgotten (rework round 2, P1-1).
+	rejected map[uint32]time.Time
 
 	// provisionalSettings marks a client session created from
 	// conservative provisional settings with no negotiation
@@ -359,6 +382,16 @@ type Stream struct {
 	// performs the terminal actions, so a stream can never be
 	// confirmed and reset by two paths at once.
 	acceptPhase atomic.Uint32
+	// rstClaimed arbitrates the stream's terminal RST: the
+	// first terminal path to claim it is the only one that
+	// puts an RST on the wire for this stream. The pending
+	// deadline, the handler-failure path, the opener deadline
+	// and Stream.Close can all reach the terminal transition
+	// concurrently; the accept-phase claim orders the state
+	// machine, and this claim orders the frame itself, so
+	// their interleavings emit exactly one RST (rework
+	// round 2, P0-3).
+	rstClaimed atomic.Bool
 	// openPhase is the opening side's two-phase state for an
 	// outgoing stream (openPhase* values). It is transitioned
 	// only by the read loop while handling SYNACK / CONNECTED,
@@ -375,6 +408,16 @@ type Stream struct {
 	pendingCancel context.CancelFunc
 	pendingStop   func() bool
 	openTimer     *time.Timer
+	// pendingBuffered is this stream's contribution to the
+	// session's async-pending-buffered gauge: early-data bytes
+	// delivered while the stream's establishment was still
+	// unresolved and not yet consumed. It is guarded by
+	// st.mu — deliver adds under it, consumeLocked settles
+	// under it, and releasePendingBuffered zeroes it at the
+	// terminal transition under it — so the gauge settles
+	// atomically with the phase change and always returns to
+	// zero (rework round 2, P1-3).
+	pendingBuffered int
 	// These counters are protected by session.flow.mu.
 	sendLeft, recvLeft, recvConsumed int
 	// earlyDataCap bounds how many bytes this stream may send
@@ -1288,15 +1331,24 @@ func (s *Session) expireUnconfirmedOpen(id uint32) {
 		}
 	}
 
-	if reset, err := protocol.NewRST(id); err == nil {
-		// Best effort only: the local teardown below is the
-		// deterministic outcome; the reset just lets the peer
-		// reclaim its side promptly when it does arrive.
-		_ = s.sendFrame(s.ctx, reset)
+	if stream.claimTerminalRST() {
+		if reset, err := protocol.NewRST(id); err == nil {
+			// Best effort only: the local teardown below is
+			// the deterministic outcome; the reset just lets
+			// the peer reclaim its side promptly when it
+			// does arrive.
+			_ = s.sendFrame(s.ctx, reset)
+		}
 	}
 
 	stream.abort(ErrAsyncPendingTimeout)
 	s.removeStream(id)
+}
+
+// claimTerminalRST wins the right to send this stream's one
+// terminal RST. See Stream.rstClaimed.
+func (st *Stream) claimTerminalRST() bool {
+	return st.rstClaimed.CompareAndSwap(false, true)
 }
 
 func (st *Stream) markReady() { st.readyOnce.Do(func() { close(st.ready) }) }
@@ -1381,16 +1433,25 @@ func (st *Stream) lockWrite(ctx context.Context) error {
 func (st *Stream) unlockWrite() { st.writeGate <- struct{}{} }
 
 // noteRejectedLocked records a stream ID refused at SYN
-// admission (s.mu held). See Session.rejected for the bound
-// and its rationale.
+// admission (s.mu held). See Session.rejected for the
+// retention rules: at the soft bound, only entries older
+// than rejectedStreamTTL are evicted; a fresh rejection is
+// always recorded, even if that grows the set past the
+// bound, because forgetting it could turn its trailing data
+// into a session-fatal unknown-stream error (P1-1).
 func (s *Session) noteRejectedLocked(id uint32) {
 	if s.rejected == nil {
-		s.rejected = make(map[uint32]struct{})
+		s.rejected = make(map[uint32]time.Time)
 	}
 	if len(s.rejected) >= maxRejectedStreamIDs {
-		s.rejected = make(map[uint32]struct{})
+		cutoff := time.Now().Add(-rejectedStreamTTL)
+		for rid, at := range s.rejected {
+			if at.Before(cutoff) {
+				delete(s.rejected, rid)
+			}
+		}
 	}
-	s.rejected[id] = struct{}{}
+	s.rejected[id] = time.Now()
 }
 
 // isRejectedLocked reports whether id was refused at SYN
@@ -1474,51 +1535,31 @@ func (s *Session) handleIncomingSYN(
 	s.counters.IncStreamsOpened()
 	s.counters.AddActiveStreams(1)
 
+	// Every admitted stream's handler runs under a
+	// stream-scoped context (see newStreamHandlerContext) —
+	// the two-phase path and the synchronous fallback alike.
+	// The fallback used to receive the bare session context,
+	// so a fallback stream removed mid-dial (peer reset,
+	// local close) left its dial running until the session
+	// ended (rework round 2, P1-2).
+	handlerCtx := s.newStreamHandlerContext(stream)
+
 	// Two-phase admission: with async open negotiated and the
 	// pending budget not exhausted, the stream is acknowledged
 	// immediately and the handler completes the establishment
 	// in the background. Otherwise the stream takes the
 	// synchronous path below, exactly as before.
 	useAsync := false
-	var handlerCtx context.Context
 	if s.asyncOpen.Load() && s.asyncPending < s.asyncPendingLimit {
 		s.asyncPending++
 		stream.acceptPhase.Store(asyncPhasePending)
-		// The handler runs under a stream-scoped context: it
-		// is cancelled when the session ends, when the stream
-		// is aborted (deadline, peer reset, removal), and by
-		// nothing else. In particular a successful handler
-		// return does NOT cancel it — the handler's relay
-		// derives its lifetime from this context, so cancelling
-		// on success would kill the forwarding it just started.
-		// The deadline path cancels it indirectly by aborting
-		// the stream, which fires the stream-done hook.
-		var cancel context.CancelFunc
-		handlerCtx, cancel = context.WithCancel(s.ctx)
-		stream.pendingCancel = cancel
-		// Bridge the stream's done channel into the handler
-		// context: aborting the stream (deadline, peer reset,
-		// removal, session teardown) cancels the dial.
-		// pendingStop detaches the bridge once the stream
-		// resolves, so a confirmed stream's relay — which
-		// derives its lifetime from handlerCtx — is never
-		// cancelled by it afterwards.
-		bridgeCtx, bridgeStop := context.WithCancel(context.Background())
-		stream.pendingStop = func() bool {
-			bridgeStop()
-			return true
-		}
-		go func() {
-			select {
-			case <-stream.done:
-				cancel()
-			case <-bridgeCtx.Done():
-			}
-		}()
 		stream.pendingTimer = time.AfterFunc(
 			s.asyncPendingTimeout,
 			func() { s.expireAsyncPending(frame.StreamID) },
 		)
+		// Only dials admitted on the two-phase path count
+		// toward async_dials_active (see egress.MarkAsyncDial).
+		handlerCtx = egress.MarkAsyncDial(handlerCtx)
 		useAsync = true
 	}
 
@@ -1535,6 +1576,20 @@ func (s *Session) handleIncomingSYN(
 			return nil
 		}
 		if err := s.sendFrame(s.ctx, accepted); err != nil {
+			// The Accepted frame is a must-deliver
+			// establishment confirmation: the opener keys its
+			// whole second phase off it. If it cannot even be
+			// queued, silently dropping the stream leaves a
+			// v4 opener waiting for a frame that will never
+			// arrive until its own deadline fires — so this
+			// takes the same deterministic convergence as a
+			// failed CONNECTED/RST (rework round 2, P0-5):
+			// terminate the session, the one outcome the
+			// opener is guaranteed to observe.
+			s.fail(fmt.Errorf(
+				"send SYNACK Accepted for stream %d: %w",
+				frame.StreamID, err,
+			))
 			stream.abort(err)
 			s.removeStream(frame.StreamID)
 			return nil
@@ -1549,7 +1604,7 @@ func (s *Session) handleIncomingSYN(
 	// session read loop so one slow dial cannot block other streams.
 	go func() {
 		err := handler(
-			s.ctx,
+			handlerCtx,
 			stream,
 			destination,
 		)
@@ -1581,6 +1636,15 @@ func (s *Session) handleIncomingSYN(
 			s.ctx,
 			response,
 		); sendErr != nil {
+			// The synchronous SYNACK is likewise a
+			// must-deliver establishment confirmation
+			// (P0-5): if it cannot be queued, the opener
+			// waits on a reply that will never come, so the
+			// failure converges on session termination.
+			s.fail(fmt.Errorf(
+				"send SYNACK for stream %d: %w",
+				frame.StreamID, sendErr,
+			))
 			stream.abort(sendErr)
 			s.removeStream(frame.StreamID)
 			return
@@ -1596,6 +1660,44 @@ func (s *Session) handleIncomingSYN(
 	}()
 
 	return nil
+}
+
+// newStreamHandlerContext builds the stream-scoped context an
+// incoming stream's handler runs under (s.mu held; the result
+// is stored on the stream for the removal path). The context
+// is cancelled when the session ends, when the stream is
+// aborted (deadline, peer reset, removal), and by nothing
+// else. In particular a successful handler return does NOT
+// cancel it — the handler's relay derives its lifetime from
+// this context, so cancelling on success would kill the
+// forwarding it just started. The deadline path cancels it
+// indirectly by aborting the stream, which fires the
+// stream-done hook. Removal cancels it directly through
+// Stream.cancelPendingDial.
+func (s *Session) newStreamHandlerContext(stream *Stream) context.Context {
+	var cancel context.CancelFunc
+	handlerCtx, cancel := context.WithCancel(s.ctx)
+	stream.pendingCancel = cancel
+	// Bridge the stream's done channel into the handler
+	// context: aborting the stream (deadline, peer reset,
+	// removal, session teardown) cancels the dial.
+	// pendingStop detaches the bridge once the stream
+	// resolves, so a confirmed stream's relay — which
+	// derives its lifetime from handlerCtx — is never
+	// cancelled by it afterwards.
+	bridgeCtx, bridgeStop := context.WithCancel(context.Background())
+	stream.pendingStop = func() bool {
+		bridgeStop()
+		return true
+	}
+	go func() {
+		select {
+		case <-stream.done:
+			cancel()
+		case <-bridgeCtx.Done():
+		}
+	}()
+	return handlerCtx
 }
 
 // resolveAsyncPending claims the terminal transition of a
@@ -1639,16 +1741,23 @@ func (s *Session) claimAsyncPendingLocked(stream *Stream) bool {
 	return true
 }
 
-// releasePendingBuffered removes a resolved pending stream's
-// still-buffered early data from the pending-bytes gauge.
-// Bytes already consumed left the gauge in consumeLocked
-// (which only counts while the stream is pending); the claim
-// flips the phase before this runs, so each byte leaves the
-// gauge exactly once. Called on every terminal path —
-// confirmation, handler failure, deadline, teardown.
+// releasePendingBuffered settles a resolved pending stream's
+// remaining contribution to the pending-bytes gauge. It
+// subtracts the stream's pendingBuffered ledger — not the
+// receive buffer's current length: the ledger is the exact
+// set of bytes deliver charged to the gauge and consumption
+// has not yet settled, all under st.mu, so the settlement is
+// atomic with respect to deliver and consumeLocked and the
+// gauge returns to exactly zero. (Reading recv.Len() here
+// raced with abort's buffer discard: bytes the abort had
+// already thrown away were never subtracted, leaving a
+// permanent residue — rework round 2, P1-3.) Called on every
+// terminal path — confirmation, handler failure, deadline,
+// local close, teardown.
 func (s *Session) releasePendingBuffered(stream *Stream) {
 	stream.mu.Lock()
-	buffered := stream.recv.Len()
+	buffered := stream.pendingBuffered
+	stream.pendingBuffered = 0
 	stream.mu.Unlock()
 	if buffered > 0 {
 		s.counters.AddAsyncPendingBufferedBytes(int64(-buffered))
@@ -1713,12 +1822,14 @@ func (s *Session) completeAsyncOpen(
 			return
 		}
 		s.releasePendingBuffered(stream)
-		if reset, buildErr := protocol.NewRST(stream.id); buildErr == nil {
-			if sendErr := s.sendFrame(s.ctx, reset); sendErr != nil {
-				s.fail(fmt.Errorf(
-					"send async open reset for stream %d: %w",
-					stream.id, sendErr,
-				))
+		if stream.claimTerminalRST() {
+			if reset, buildErr := protocol.NewRST(stream.id); buildErr == nil {
+				if sendErr := s.sendFrame(s.ctx, reset); sendErr != nil {
+					s.fail(fmt.Errorf(
+						"send async open reset for stream %d: %w",
+						stream.id, sendErr,
+					))
+				}
 			}
 		}
 		stream.abort(err)
@@ -1783,12 +1894,14 @@ func (s *Session) expireAsyncPending(id uint32) {
 
 	s.releasePendingBuffered(stream)
 
-	if reset, err := protocol.NewRST(id); err == nil {
-		if sendErr := s.sendFrame(s.ctx, reset); sendErr != nil {
-			s.fail(fmt.Errorf(
-				"send async open timeout reset for stream %d: %w",
-				id, sendErr,
-			))
+	if stream.claimTerminalRST() {
+		if reset, err := protocol.NewRST(id); err == nil {
+			if sendErr := s.sendFrame(s.ctx, reset); sendErr != nil {
+				s.fail(fmt.Errorf(
+					"send async open timeout reset for stream %d: %w",
+					id, sendErr,
+				))
+			}
 		}
 	}
 
@@ -1837,6 +1950,19 @@ func (s *Session) handleSYNACK(
 		return nil
 	}
 
+	// Every transition below is a compare-and-swap raced
+	// against the unconfirmed-phase deadline
+	// (expireUnconfirmedOpen): the deadline may already have
+	// terminated the stream locally (phase Closed, stream on
+	// its way out of the table) while this SYNACK was in
+	// flight. A legal confirmation that loses that race is
+	// swallowed under retired-stream semantics — it must not
+	// resurrect the stream, and it must not be escalated
+	// into a session failure that would take healthy streams
+	// down with it (rework round 2, P0-2). A confirmation
+	// that arrives in any other unexpected phase — a true
+	// duplicate, an illegal transition, a phase the local
+	// side never entered — remains a protocol error.
 	switch status {
 	case protocol.SYNACKStatusOK:
 		// Final status: legal from the synchronous wait and
@@ -1844,57 +1970,95 @@ func (s *Session) handleSYNACK(
 		// this SYN synchronously — e.g. its pending budget
 		// was exhausted — so the optimistic stream completes
 		// in one phase after all).
-		phase := stream.openPhase.Load()
-		if phase != openPhaseAwaitingSYNACK && phase != openPhaseLocalPending {
-			return fmt.Errorf(
-				"SYNACK OK in invalid open phase %d for stream %d",
-				phase, frame.StreamID,
-			)
+		for {
+			phase := stream.openPhase.Load()
+			if phase == openPhaseClosed {
+				return nil
+			}
+			if phase != openPhaseAwaitingSYNACK && phase != openPhaseLocalPending {
+				return fmt.Errorf(
+					"SYNACK OK in invalid open phase %d for stream %d",
+					phase, frame.StreamID,
+				)
+			}
+			if stream.openPhase.CompareAndSwap(phase, openPhaseConnected) {
+				break
+			}
 		}
-		stream.openPhase.Store(openPhaseConnected)
 		s.stopOpenTimer(stream)
 		s.setEarlyDataCap(stream, 0)
 		stream.markReady()
 		stream.markConnected()
 
 	case protocol.SYNACKStatusAccepted:
-		// First-phase status: legal only when this session's
-		// authoritative negotiation enabled two-phase open.
-		// A peer sending it without that confirmation is
-		// broken or hostile; the session cannot trust its
-		// state machine after this.
+		// First-phase status: legal only when this session
+		// negotiated two-phase open — and, on a session whose
+		// authoritative settings arrive as a correction, only
+		// once that correction has actually been applied. The
+		// asyncOpen flag alone is not proof: it can be
+		// inherited from the negotiation cache before this
+		// session's own confirmation lands, and an Accepted
+		// that predates the confirmation would admit a stream
+		// against parameters the server has not agreed to for
+		// this session (rework round 2, P0-4). A peer sending
+		// it without that confirmation is broken or hostile;
+		// the session cannot trust its state machine after
+		// this.
 		if !s.asyncOpen.Load() {
 			return fmt.Errorf(
 				"SYNACK Accepted without negotiated async open for stream %d",
 				frame.StreamID,
 			)
 		}
-		phase := stream.openPhase.Load()
-		if phase != openPhaseAwaitingSYNACK && phase != openPhaseLocalPending {
+		if s.settingsConfirm != nil && s.negoState.Load() != negoConfirmed {
 			return fmt.Errorf(
-				"SYNACK Accepted in invalid open phase %d for stream %d",
-				phase, frame.StreamID,
+				"SYNACK Accepted before authoritative settings confirmed for stream %d",
+				frame.StreamID,
 			)
 		}
-		stream.openPhase.Store(openPhaseAccepted)
-		// From here the Accepted-phase sub-limit replaces the
-		// optimistic hard cap; bytes already sent count
-		// against it (see reserve).
-		s.setEarlyDataCap(stream, defaultMaxAsyncPendingBufferedBytes)
-		if phase == openPhaseAwaitingSYNACK {
-			s.startOpenTimer(stream)
+		for {
+			phase := stream.openPhase.Load()
+			if phase == openPhaseClosed {
+				return nil
+			}
+			if phase != openPhaseAwaitingSYNACK && phase != openPhaseLocalPending {
+				return fmt.Errorf(
+					"SYNACK Accepted in invalid open phase %d for stream %d",
+					phase, frame.StreamID,
+				)
+			}
+			if stream.openPhase.CompareAndSwap(phase, openPhaseAccepted) {
+				// From here the Accepted-phase sub-limit
+				// replaces the optimistic hard cap; bytes
+				// already sent count against it (see
+				// reserve).
+				s.setEarlyDataCap(stream, defaultMaxAsyncPendingBufferedBytes)
+				if phase == openPhaseAwaitingSYNACK {
+					s.startOpenTimer(stream)
+				}
+				break
+			}
 		}
 		stream.markReady()
 
 	default:
 		// Failed / Rejected: a final refusal.
+		if stream.openPhase.Load() == openPhaseClosed {
+			// The local deadline already terminated the
+			// stream; the refusal changes nothing.
+			return nil
+		}
 		if stream.openPhase.Load() == openPhaseLocalPending {
 			// The stream was already returned to the caller,
 			// so the refusal cannot travel back as an
 			// OpenStream error: it surfaces as a reset on
 			// the stream (the documented optimistic
 			// failure semantics).
-			stream.openPhase.Store(openPhaseClosed)
+			if !stream.openPhase.CompareAndSwap(openPhaseLocalPending, openPhaseClosed) {
+				// The deadline claimed the stream in the
+				// same instant; its teardown already ran.
+				return nil
+			}
 			s.stopOpenTimer(stream)
 			stream.abort(ErrIncomingRejected)
 			s.removeStream(frame.StreamID)
@@ -1944,6 +2108,15 @@ func (s *Session) handleStreamConnected(
 	}
 
 	if !stream.openPhase.CompareAndSwap(openPhaseAccepted, openPhaseConnected) {
+		if stream.openPhase.Load() == openPhaseClosed {
+			// The local unconfirmed-phase deadline
+			// terminated the stream while this confirmation
+			// was in flight. The confirmation is legal but
+			// late: swallow it under retired-stream
+			// semantics instead of escalating it into a
+			// session failure (rework round 2, P0-2).
+			return nil
+		}
 		return fmt.Errorf(
 			"CONNECTED in invalid open phase %d for stream %d",
 			stream.openPhase.Load(), frame.StreamID,
@@ -1976,6 +2149,15 @@ func (s *Session) handlePSH(frame *protocol.Frame) error {
 			return s.discardLatePSH(len(frame.Payload))
 		}
 		return fmt.Errorf("PSH references unknown stream %d", frame.StreamID)
+	}
+	if stream.openPhase.Load() == openPhaseClosed {
+		// The stream was terminated locally (deadline,
+		// cancellation) but has not left the table yet; data
+		// the peer sent before learning that is late data
+		// under retired-stream semantics, discarded
+		// per-stream like the stream == nil case above
+		// (rework round 2, P0-2).
+		return s.discardLatePSH(len(frame.Payload))
 	}
 	if err := stream.checkInboundPhase("PSH"); err != nil {
 		return err
@@ -2021,6 +2203,13 @@ func (s *Session) handleFIN(
 			"FIN references unknown stream %d",
 			frame.StreamID,
 		)
+	}
+
+	if stream.openPhase.Load() == openPhaseClosed {
+		// Locally terminated, not yet removed from the
+		// table: a late FIN under retired-stream semantics
+		// (rework round 2, P0-2).
+		return nil
 	}
 
 	if err := stream.checkInboundPhase("FIN"); err != nil {
@@ -2190,6 +2379,24 @@ func (s *Session) shutdown() {
 
 		for id, stream := range s.streams {
 			if stream != nil {
+				// Session teardown is a terminal path like
+				// any other and goes through the same
+				// arbitration (rework round 2, P0-3): claim
+				// any still-pending establishment so its slot
+				// is released, its deadline stopped and its
+				// handler context cancelled through the one
+				// lifecycle — deleting the stream from the
+				// table directly used to leave the pending
+				// count (and a live dial) behind.
+				s.claimAsyncPendingLocked(stream)
+				s.releasePendingBuffered(stream)
+				stream.cancelPendingDial()
+				if stream.openTimer != nil {
+					stream.openTimer.Stop()
+					stream.openTimer = nil
+				}
+				stream.openPhase.Store(openPhaseClosed)
+
 				// A draining peer may close immediately after its final FIN.
 				// Preserve unread data when both sides have sent FIN.
 				if !errors.Is(s.terminalErr, io.EOF) || !stream.LocalClosed() || !stream.RemoteClosed() {
@@ -2434,13 +2641,33 @@ func (st *Stream) Close() error {
 	}
 	var sendErr error
 	st.closeOnce.Do(func() {
+		// A stream still in two-phase establishment first
+		// goes through the terminal claim (rework round 2,
+		// P0-3): winning it makes this close the establishment
+		// arbiter (slot released here, buffered gauge settled
+		// here); losing it means the deadline or the handler
+		// owns the establishment outcome. Independently, the
+		// RST below is gated by the per-stream terminal-RST
+		// claim (Stream.claimTerminalRST): whichever terminal
+		// path — this close, the pending deadline, the
+		// handler-failure path — claims it first sends the
+		// stream's only RST, so no interleaving of close and
+		// deadline can put [SYNACK RST RST] on the wire. A
+		// stream whose handler succeeded never has its RST
+		// claimed by the establishment paths, so a normal
+		// close still sends it.
+		if st.acceptPhase.Load() == asyncPhasePending {
+			if st.session.resolveAsyncPending(st) {
+				st.session.releasePendingBuffered(st)
+			}
+		}
 		st.mu.Lock()
 		alreadyReset := st.resetErr != nil
 		graceful := st.localClosed && st.remoteClosed
 		st.mu.Unlock()
 		// Abort first to wake a writer blocked on credit or queue capacity.
 		st.abort(ErrStreamClosed)
-		if !alreadyReset && !graceful {
+		if !alreadyReset && !graceful && st.claimTerminalRST() {
 			// Serialize RST behind already-queued data and never wait for
 			// credit. The current writer observes st.done and releases gate.
 			select {
@@ -2503,6 +2730,12 @@ func (st *Stream) deliver(data []byte) error {
 				// establishment counts toward the pending
 				// backlog gauge until it is consumed or the
 				// stream resolves (see releasePendingBuffered).
+				// The per-stream ledger is updated under the
+				// same st.mu that consumeLocked and
+				// releasePendingBuffered settle under, so a
+				// byte is added exactly once and settled
+				// exactly once (P1-3).
+				st.pendingBuffered += n
 				s.counters.AddAsyncPendingBufferedBytes(int64(n))
 			}
 			close(st.recvNotify)
