@@ -1,3 +1,11 @@
+// AUTO-SYNCED FILE — DO NOT EDIT IN THIS REPOSITORY.
+//
+// Mirrored from the lantls main repository (internal/session/settings.go) by
+// scripts/sync-xray-mirror.sh. Edit the main repository and
+// re-run the sync; CI in both repositories verifies that
+// this copy matches its source (see MIRROR-MANIFEST in the
+// mirrored config package).
+
 package session
 
 import (
@@ -13,9 +21,12 @@ import (
 )
 
 const (
-	DefaultIdleTimeoutSeconds uint32 = 300
-	DefaultMaxStreams         uint32 = 64
-	DefaultReuseLimit         uint32 = 2048
+	// The negotiation defaults below are defined once in the
+	// protocol package and aliased here; do not restate the
+	// values in this package.
+	DefaultIdleTimeoutSeconds uint32 = protocol.DefaultIdleTimeoutSeconds
+	DefaultMaxStreams         uint32 = protocol.DefaultMaxStreams
+	DefaultReuseLimit         uint32 = protocol.DefaultReuseLimit
 
 	MaxIdleTimeoutSeconds uint32 = 86400
 	MaxNegotiatedStreams  uint32 = 4096

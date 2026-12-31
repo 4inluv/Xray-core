@@ -68,8 +68,12 @@ func NewClient(ctx context.Context, config *ClientConfig) (*Client, error) {
 	if config.Port == 0 {
 		return nil, errors.New("lantls server port is not set")
 	}
-	if config.DeviceId <= 0 {
-		return nil, errors.New("lantls device_id is not set")
+	// The device ID range is the configuration contract
+	// defined once in the mirrored config package
+	// (MinDeviceID..MaxDeviceID, 0..15); device 0 is a valid
+	// device, matching the standalone client's validation.
+	if config.DeviceId < lconfig.MinDeviceID || config.DeviceId > lconfig.MaxDeviceID {
+		return nil, errors.New("lantls device_id must be between 0 and 15")
 	}
 
 	serverName := config.ServerName
@@ -100,11 +104,14 @@ func NewClient(ctx context.Context, config *ClientConfig) (*Client, error) {
 		Device: lconfig.ClientDeviceConfig{
 			ID: int(config.DeviceId),
 		},
+		// Pool sizes come from the config package's single
+		// default definition, not literals, so this adapter
+		// cannot drift from the standalone client again.
 		SessionPool: lconfig.SessionPoolConfig{
-			MinSessions:          4,
-			MaxSessions:          4,
-			MaxStreamsPerSession: 64,
-			Prewarm:              false,
+			MinSessions:          lconfig.DefaultPoolMinSessions,
+			MaxSessions:          lconfig.DefaultPoolMaxSessions,
+			MaxStreamsPerSession: lconfig.DefaultPoolMaxStreamsPerSession,
+			Prewarm:              lconfig.DefaultPoolPrewarm,
 		},
 		Network: lconfig.NetworkConfig{
 			DialTimeoutSeconds:      10,

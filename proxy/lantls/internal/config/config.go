@@ -1,3 +1,11 @@
+// AUTO-SYNCED FILE — DO NOT EDIT IN THIS REPOSITORY.
+//
+// Mirrored from the lantls main repository (internal/config/config.go) by
+// scripts/sync-xray-mirror.sh. Edit the main repository and
+// re-run the sync; CI in both repositories verifies that
+// this copy matches its source (see MIRROR-MANIFEST in the
+// mirrored config package).
+
 package config
 
 import (
@@ -17,6 +25,17 @@ const (
 // DefaultFallbackAddress is the default real-site backend that
 // unauthenticated connections are relayed to.
 const DefaultFallbackAddress = "127.0.0.1:8443"
+
+// MinDeviceID and MaxDeviceID bound the device IDs a
+// configuration may assign. The range is part of the
+// configuration contract defined once here: the validators in
+// this package enforce it, and adapters in other repositories
+// (the xray outbound) enforce the same bounds sourced from
+// these constants wherever this package is importable.
+const (
+	MinDeviceID = 0
+	MaxDeviceID = 15
+)
 
 // ServerConfig contains all server-side configuration.
 type ServerConfig struct {
@@ -166,11 +185,36 @@ type ClientSessionConfig struct {
 }
 
 // SessionPoolConfig contains client-side session pool parameters.
+//
+// The defaults for the zero value are defined once in v2.go
+// (DefaultPoolMinSessions and companions) and consumed by every
+// client face: this package's defaults filler, the session
+// pool's own default configuration, and the xray adapter.
 type SessionPoolConfig struct {
-	MinSessions          int  `json:"min_sessions"`
-	MaxSessions          int  `json:"max_sessions"`
-	MaxStreamsPerSession int  `json:"max_streams_per_session"`
-	Prewarm              bool `json:"prewarm"`
+	// MinSessions is the pool's warm floor: the level the pool
+	// keeps available for reuse and the threshold below which
+	// idle sessions are not reclaimed as excess.
+	//
+	// It is NOT a promise that sessions exist: with Prewarm
+	// false the pool starts empty, sessions are dialed on
+	// demand, and a drained pool is not topped back up to
+	// MinSessions in the background. The value bounds
+	// idle-session reclamation, and — only with Prewarm true —
+	// how many sessions are dialed at startup.
+	MinSessions int `json:"min_sessions"`
+
+	// MaxSessions bounds the sessions the pool may hold or
+	// have in creation at once.
+	MaxSessions int `json:"max_sessions"`
+
+	// MaxStreamsPerSession is the pool-local scheduling cap
+	// on concurrent streams per session; the negotiated
+	// server-advertised limit still applies on top.
+	MaxStreamsPerSession int `json:"max_streams_per_session"`
+
+	// Prewarm dials MinSessions sessions at pool startup
+	// instead of letting the pool fill on demand.
+	Prewarm bool `json:"prewarm"`
 }
 
 // NetworkConfig contains network timeout and keepalive parameters.

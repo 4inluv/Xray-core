@@ -1,3 +1,11 @@
+// AUTO-SYNCED FILE — DO NOT EDIT IN THIS REPOSITORY.
+//
+// Mirrored from the lantls main repository (internal/session/pool.go) by
+// scripts/sync-xray-mirror.sh. Edit the main repository and
+// re-run the sync; CI in both repositories verifies that
+// this copy matches its source (see MIRROR-MANIFEST in the
+// mirrored config package).
+
 package session
 
 import (
@@ -8,16 +16,23 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/xtls/xray-core/proxy/lantls/internal/config"
 	"github.com/xtls/xray-core/proxy/lantls/internal/protocol"
 )
 
 const (
-	maxOpenAttempts             = 2
-	udpAcquireTimeout           = 5 * time.Second
-	udpControlGrace             = 10 * time.Millisecond
-	DefaultMinWarmSessions      = 2
-	DefaultMaxSessions          = 4
-	DefaultMaxStreamsPerSession = 64
+	maxOpenAttempts   = 2
+	udpAcquireTimeout = 5 * time.Second
+	udpControlGrace   = 10 * time.Millisecond
+
+	// The pool size defaults are defined once in the config
+	// package (config.DefaultPoolMinSessions and companions)
+	// and aliased here, so the pool's own defaults, the
+	// client configuration defaults and the xray adapter
+	// share a single definition.
+	DefaultMinWarmSessions      = config.DefaultPoolMinSessions
+	DefaultMaxSessions          = config.DefaultPoolMaxSessions
+	DefaultMaxStreamsPerSession = config.DefaultPoolMaxStreamsPerSession
 	DefaultPoolIdleTimeout      = 300 * time.Second
 	DefaultPoolCheckInterval    = 5 * time.Second
 	DefaultPoolWaitInterval     = 200 * time.Millisecond
@@ -63,6 +78,14 @@ type SessionFactory func(
 type SessionPoolConfig struct {
 	// MinWarmSessions is the number of sessions maintained
 	// during normal operation.
+	//
+	// It is a retention floor, not a fill guarantee: unless
+	// prewarm is enabled the pool starts empty, sessions are
+	// dialed on demand, and a drained pool is not topped back
+	// up to this level in the background. The value bounds
+	// how far idle-session reclamation may shrink the pool
+	// and — with prewarm enabled — how many sessions are
+	// dialed at startup.
 	//
 	// Allowed range: 1-64 (not above MaxSessions).
 	MinWarmSessions int

@@ -35,8 +35,13 @@ func (c *LantlsClientConfig) Build() (proto.Message, error) {
 	if c.Port == 0 {
 		return nil, errors.New("lantls server port is not set")
 	}
-	if c.DeviceID <= 0 {
-		return nil, errors.New("lantls deviceId is not set")
+	// Device IDs span 0..15 per the lantls configuration
+	// contract (config.MinDeviceID/MaxDeviceID in the
+	// mirrored config package, which this package cannot
+	// import); device 0 is valid, as in the standalone
+	// client's validation.
+	if c.DeviceID < 0 || c.DeviceID > 15 {
+		return nil, errors.New("lantls deviceId must be between 0 and 15")
 	}
 
 	inline := c.DevicePrivateKey != "" || c.MasterSecret != ""

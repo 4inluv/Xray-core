@@ -1,3 +1,11 @@
+// AUTO-SYNCED FILE — DO NOT EDIT IN THIS REPOSITORY.
+//
+// Mirrored from the lantls main repository (internal/config/v2.go) by
+// scripts/sync-xray-mirror.sh. Edit the main repository and
+// re-run the sync; CI in both repositories verifies that
+// this copy matches its source (see MIRROR-MANIFEST in the
+// mirrored config package).
+
 package config
 
 import (
@@ -7,6 +15,18 @@ import (
 
 const (
 	DefaultRelayBufferSize = 256 << 10
+
+	// Client session-pool defaults, defined once here and
+	// consumed by every client face: the defaults filler in
+	// this package (ClientConfig.ApplyV2Defaults), the session
+	// pool's own default configuration (internal/session,
+	// whose DefaultMinWarmSessions and companions alias these),
+	// and the xray adapter's client construction. Changing a
+	// pool default means changing it here only.
+	DefaultPoolMinSessions          = 4
+	DefaultPoolMaxSessions          = 4
+	DefaultPoolMaxStreamsPerSession = 64
+	DefaultPoolPrewarm              = false
 	// Window defaults are sized for high-BDP paths: a single stream
 	// is credit-capped at window/RTT, so 256 KiB would throttle a
 	// 65 ms path to ~30 Mbps. 2 MiB per stream / 16 MiB per session
@@ -107,13 +127,13 @@ func (c *ServerConfig) ApplyV2Defaults() error {
 
 func (c *ClientConfig) ApplyV2Defaults() error {
 	if c.SessionPool.MaxSessions == 0 {
-		c.SessionPool.MaxSessions = 4
+		c.SessionPool.MaxSessions = DefaultPoolMaxSessions
 	}
 	if c.SessionPool.MinSessions == 0 {
-		c.SessionPool.MinSessions = min(2, c.SessionPool.MaxSessions)
+		c.SessionPool.MinSessions = min(DefaultPoolMinSessions, c.SessionPool.MaxSessions)
 	}
 	if c.SessionPool.MaxStreamsPerSession == 0 {
-		c.SessionPool.MaxStreamsPerSession = 64
+		c.SessionPool.MaxStreamsPerSession = DefaultPoolMaxStreamsPerSession
 	}
 	return applyV2Defaults(c.DeploymentID, &c.RelayBufferSize, &c.Protocol, &c.Padding)
 }

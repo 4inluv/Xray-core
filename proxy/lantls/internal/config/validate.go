@@ -1,3 +1,11 @@
+// AUTO-SYNCED FILE — DO NOT EDIT IN THIS REPOSITORY.
+//
+// Mirrored from the lantls main repository (internal/config/validate.go) by
+// scripts/sync-xray-mirror.sh. Edit the main repository and
+// re-run the sync; CI in both repositories verifies that
+// this copy matches its source (see MIRROR-MANIFEST in the
+// mirrored config package).
+
 package config
 
 import (
@@ -8,8 +16,11 @@ import (
 )
 
 const (
-	minDeviceID = 0
-	maxDeviceID = 15
+	// The device ID bounds are defined once in config.go
+	// (MinDeviceID/MaxDeviceID) and aliased here for the
+	// validators' local use.
+	minDeviceID = MinDeviceID
+	maxDeviceID = MaxDeviceID
 
 	maxAllowedFrameSize = 16 << 20
 	maxAllowedSessions  = 4096
@@ -132,6 +143,7 @@ func validateTLSCommon(cfg TLSConfig) error {
 	}
 
 	if (cfg.CertFile == "") != (cfg.KeyFile == "") {
+
 		return fmt.Errorf(
 			"tls.cert_file and tls.key_file must be configured together",
 		)
@@ -169,6 +181,7 @@ func validateNetwork(cfg NetworkConfig) error {
 	}
 
 	if cfg.DialTimeoutSeconds == 0 {
+
 		return fmt.Errorf(
 			"network.dial_timeout_seconds must be positive",
 		)
@@ -255,6 +268,7 @@ func validateProtocol(cfg ProtocolConfig) error {
 		return fmt.Errorf(
 			"protocol.max_buffer_per_session must be at least max_buffer_per_stream",
 		)
+
 	}
 
 	if cfg.MaxBufferPerSession > maxAllowedBuffer {
@@ -315,6 +329,14 @@ func validateSession(cfg SessionConfig) error {
 		)
 	}
 
+	if cfg.HeartbeatMissLimit < 0 ||
+		cfg.HeartbeatMissLimit > maxHeartbeatMissLimit {
+		return fmt.Errorf(
+			"session.heartbeat_miss_limit must be between 0 and %d",
+			maxHeartbeatMissLimit,
+		)
+	}
+
 	return nil
 }
 
@@ -335,6 +357,7 @@ func validateUDP(cfg UDPConfig) error {
 		return fmt.Errorf(
 			"udp.idle_timeout_seconds must be between 1 and 86400",
 		)
+
 	}
 
 	if cfg.MaxAssociations < 1 ||
@@ -357,6 +380,12 @@ func ValidateServer(cfg *ServerConfig) error {
 	cfg = &copyCfg
 	if err := cfg.ApplyV2Defaults(); err != nil {
 		return err
+	}
+
+	for i, prefix := range cfg.EgressAllow {
+		if !prefix.IsValid() || prefix.Addr().Is4In6() || prefix != prefix.Masked() {
+			return fmt.Errorf("egress_allow[%d] must be a canonical IPv4 or IPv6 CIDR", i)
+		}
 	}
 
 	if cfg.Fallback.Enabled {
@@ -388,6 +417,7 @@ func ValidateServer(cfg *ServerConfig) error {
 		"tls.key_file",
 		cfg.TLS.KeyFile,
 	); err != nil {
+
 		return err
 	}
 
@@ -475,8 +505,21 @@ func ValidateServer(cfg *ServerConfig) error {
 
 	if err := validateLogging(cfg.Logging); err != nil {
 		return err
+
 	}
 
+	return nil
+}
+
+func validateLocalListen(local LocalConfig) error {
+	if err := validateAddress("local.listen", local.Listen); err != nil {
+		return err
+	}
+	host, _, _ := net.SplitHostPort(local.Listen)
+	// Require a literal so the bind cannot resolve to a different interface.
+	if !local.AllowNonLoopbackListen && !net.ParseIP(host).IsLoopback() {
+		return fmt.Errorf("local.listen requires a loopback IP unless local.allow_non_loopback_listen is true")
+	}
 	return nil
 }
 
@@ -607,10 +650,7 @@ func ValidateClient(cfg *ClientConfig) error {
 		return err
 	}
 
-	if err := validateAddress(
-		"local.listen",
-		cfg.Local.Listen,
-	); err != nil {
+	if err := validateLocalListen(cfg.Local); err != nil {
 		return err
 	}
 
