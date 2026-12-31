@@ -16,10 +16,25 @@ const (
 	maxAllowedStreams   = 65536
 	maxAllowedBuffer    = 256 << 20
 
+	// maxNegotiatedStreams mirrors session.MaxNegotiatedStreams:
+	// the negotiation layer (ServerSettings.Validate) rejects a
+	// larger per-session stream limit, so a configuration above
+	// it could never complete a single negotiation. The bound
+	// is enforced here, at configuration time, instead of
+	// surfacing as a runtime negotiation failure.
+	maxNegotiatedStreams = 4096
+
+	// maxNegotiatedIdleTimeoutSeconds mirrors
+	// session.MaxIdleTimeoutSeconds: the negotiation layer
+	// rejects a larger advertised idle timeout.
+	maxNegotiatedIdleTimeoutSeconds = 86400
+
 	minSessionLifetime = 60
 	maxSessionLifetime = 86400
 
 	maxHeartbeatInterval = 3600
+
+	maxHeartbeatMissLimit = 100
 )
 
 func validateAddress(name, address string) error {
@@ -214,10 +229,10 @@ func validateProtocol(cfg ProtocolConfig) error {
 	}
 
 	if cfg.MaxStreamsPerSession < 1 ||
-		cfg.MaxStreamsPerSession > maxAllowedStreams {
+		cfg.MaxStreamsPerSession > maxNegotiatedStreams {
 		return fmt.Errorf(
-			"protocol.max_streams_per_session must be between 1 and %d",
-			maxAllowedStreams,
+			"protocol.max_streams_per_session must be between 1 and %d (negotiation layer limit)",
+			maxNegotiatedStreams,
 		)
 	}
 
@@ -256,6 +271,13 @@ func validateSession(cfg SessionConfig) error {
 	if cfg.IdleTimeoutSeconds < 0 {
 		return fmt.Errorf(
 			"session.idle_timeout_seconds cannot be negative",
+		)
+	}
+
+	if cfg.IdleTimeoutSeconds > maxNegotiatedIdleTimeoutSeconds {
+		return fmt.Errorf(
+			"session.idle_timeout_seconds must not exceed %d (negotiation layer limit)",
+			maxNegotiatedIdleTimeoutSeconds,
 		)
 	}
 
@@ -430,6 +452,19 @@ func ValidateServer(cfg *ServerConfig) error {
 		return err
 	}
 
+	// The negotiation layer (ServerSettings.Validate) requires
+	// the cumulative stream limit to cover the per-session
+	// concurrency limit; enforce the same relation here so the
+	// configuration is rejected at load time instead of failing
+	// every negotiation at runtime.
+	if cfg.Session.ReuseLimit < cfg.Protocol.MaxStreamsPerSession {
+		return fmt.Errorf(
+			"session.reuse_limit (%d) must be at least protocol.max_streams_per_session (%d): negotiation requires reuse_limit >= max_streams",
+			cfg.Session.ReuseLimit,
+			cfg.Protocol.MaxStreamsPerSession,
+		)
+	}
+
 	if err := validateNetwork(cfg.Network); err != nil {
 		return err
 	}
@@ -440,6 +475,68 @@ func ValidateServer(cfg *ServerConfig) error {
 
 	if err := validateLogging(cfg.Logging); err != nil {
 		return err
+	}
+
+	return nil
+}
+
+// defaultHeartbeatMinSeconds and defaultHeartbeatMaxSeconds
+// mirror session.DefaultHeartbeatMin/Max: the effective client
+// heartbeat interval when the corresponding session key is
+// absent. Validation checks the cross-field ordering against
+// these effective values so a partial configuration cannot
+// smuggle in an inverted interval that only fails when the
+// heartbeat controller is constructed at session setup.
+const (
+	defaultHeartbeatMinSeconds = 30
+	defaultHeartbeatMaxSeconds = 90
+)
+
+// validateClientSession validates the optional client session
+// (heartbeat) keys. All keys are optional; set keys follow the
+// same ranges as the server-side session heartbeat keys.
+func validateClientSession(cfg ClientSessionConfig) error {
+	if cfg.HeartbeatMinSeconds < 0 {
+		return fmt.Errorf(
+			"session.heartbeat_min_seconds cannot be negative",
+		)
+	}
+
+	if cfg.HeartbeatMaxSeconds < 0 {
+		return fmt.Errorf(
+			"session.heartbeat_max_seconds cannot be negative",
+		)
+	}
+
+	if cfg.HeartbeatMaxSeconds > maxHeartbeatInterval {
+		return fmt.Errorf(
+			"session.heartbeat_max_seconds exceeds %d",
+			maxHeartbeatInterval,
+		)
+	}
+
+	if cfg.HeartbeatMissLimit < 0 ||
+		cfg.HeartbeatMissLimit > maxHeartbeatMissLimit {
+		return fmt.Errorf(
+			"session.heartbeat_miss_limit must be between 0 and %d",
+			maxHeartbeatMissLimit,
+		)
+	}
+
+	minSeconds := cfg.HeartbeatMinSeconds
+	if minSeconds == 0 {
+		minSeconds = defaultHeartbeatMinSeconds
+	}
+
+	maxSeconds := cfg.HeartbeatMaxSeconds
+	if maxSeconds == 0 {
+		maxSeconds = defaultHeartbeatMaxSeconds
+	}
+
+	if maxSeconds < minSeconds {
+		return fmt.Errorf(
+			"session.heartbeat_max_seconds cannot be smaller than heartbeat_min_seconds",
+		)
 	}
 
 	return nil
@@ -548,6 +645,10 @@ func ValidateClient(cfg *ClientConfig) error {
 		return fmt.Errorf(
 			"session_pool.max_streams_per_session is out of range",
 		)
+	}
+
+	if err := validateClientSession(cfg.Session); err != nil {
+		return err
 	}
 
 	if err := validateNetwork(cfg.Network); err != nil {
