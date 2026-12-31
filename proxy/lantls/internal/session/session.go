@@ -891,7 +891,7 @@ func runServerSession(
 		}
 	}
 
-	attachSessionControllers(sess, s.cfg.Session.HeartbeatMissLimit)
+	attachSessionControllers(sess, serverHeartbeatParams(s.cfg.Session))
 
 	if s.cfg.UDP.Enabled {
 		idle := time.Duration(
@@ -937,13 +937,67 @@ func udpSweepLoop(ctx context.Context, m *UDPManager) {
 	}
 }
 
+// heartbeatParams carries the heartbeat controller settings
+// resolved from one side's configuration. Heartbeat is not
+// negotiated: each side's controller follows its own
+// configuration. A zero field selects the compiled default at
+// attach time, so an unconfigured side behaves exactly as it
+// did before the settings were plumbed through.
+type heartbeatParams struct {
+	minInterval time.Duration
+	maxInterval time.Duration
+	timeout     time.Duration
+	missLimit   int
+}
+
+// resolve fills any zero field with the compiled default.
+func (p heartbeatParams) resolve() heartbeatParams {
+	if p.minInterval <= 0 {
+		p.minInterval = DefaultHeartbeatMin
+	}
+
+	if p.maxInterval <= 0 {
+		p.maxInterval = DefaultHeartbeatMax
+	}
+
+	if p.timeout <= 0 {
+		p.timeout = DefaultHeartbeatTimeout
+	}
+
+	return p
+}
+
+// serverHeartbeatParams converts the server session
+// configuration into heartbeat controller settings. The
+// response timeout has no configuration key (it is a fixed
+// mechanism parameter) and stays at the compiled default.
+func serverHeartbeatParams(cfg config.SessionConfig) heartbeatParams {
+	return heartbeatParams{
+		minInterval: time.Duration(cfg.HeartbeatMinSeconds) * time.Second,
+		maxInterval: time.Duration(cfg.HeartbeatMaxSeconds) * time.Second,
+		missLimit:   cfg.HeartbeatMissLimit,
+	}
+}
+
+// clientHeartbeatParams converts the client session
+// configuration into heartbeat controller settings.
+func clientHeartbeatParams(cfg config.ClientSessionConfig) heartbeatParams {
+	return heartbeatParams{
+		minInterval: time.Duration(cfg.HeartbeatMinSeconds) * time.Second,
+		maxInterval: time.Duration(cfg.HeartbeatMaxSeconds) * time.Second,
+		missLimit:   cfg.HeartbeatMissLimit,
+	}
+}
+
 // attachSessionControllers wires the per-session controllers:
 // padding shaping (with update support) and heartbeat keepalive.
 //
-// heartbeatMissLimit is the number of consecutive heartbeat
-// response timeouts tolerated before the session is torn down;
-// a value below 1 leaves the controller at its default.
-func attachSessionControllers(sess *Session, heartbeatMissLimit int) {
+// The heartbeat controller is built from params (already
+// resolved from the owning side's configuration); the miss
+// limit is the number of consecutive heartbeat response
+// timeouts tolerated before the session is torn down, and a
+// value below 1 leaves the controller at its default.
+func attachSessionControllers(sess *Session, params heartbeatParams) {
 	if scheme, err := DefaultPaddingSchemeConfig(); err == nil {
 		if state, err := NewPaddingState(scheme); err == nil {
 			sess.SetPaddingState(state)
@@ -957,14 +1011,16 @@ func attachSessionControllers(sess *Session, heartbeatMissLimit int) {
 		}
 	}
 
+	params = params.resolve()
+
 	hb, err := NewHeartbeatController(
-		DefaultHeartbeatMin,
-		DefaultHeartbeatMax,
-		DefaultHeartbeatTimeout,
+		params.minInterval,
+		params.maxInterval,
+		params.timeout,
 	)
 	if err == nil {
-		if heartbeatMissLimit > 0 {
-			_ = hb.SetMissLimit(heartbeatMissLimit)
+		if params.missLimit > 0 {
+			_ = hb.SetMissLimit(params.missLimit)
 		}
 
 		hb.SetCounters(sess.counters)
@@ -1643,7 +1699,7 @@ func (c *Client) dialSessionSync(
 	sess.optimisticOpen.Store(serverSettings.OptimisticOpen)
 	c.recordNegotiation(serverSettings)
 
-	attachSessionControllers(sess, 0)
+	attachSessionControllers(sess, clientHeartbeatParams(c.cfg.Session))
 	sess.launch()
 
 	return sess, false, nil
@@ -1793,7 +1849,7 @@ func (c *Client) dialSessionOptimistic(
 		}
 	}
 
-	attachSessionControllers(sess, 0)
+	attachSessionControllers(sess, clientHeartbeatParams(c.cfg.Session))
 	sess.launch()
 
 	return sess, nil

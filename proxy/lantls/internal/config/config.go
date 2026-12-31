@@ -40,18 +40,19 @@ type ServerConfig struct {
 
 // ClientConfig contains all client-side configuration.
 type ClientConfig struct {
-	DeploymentID     string             `json:"deployment_id,omitempty"`
-	RelayBufferSize  int                `json:"relay_buffer_size,omitempty"`
-	Padding          PaddingConfig      `json:"padding,omitempty"`
-	Protocol         ProtocolConfig     `json:"protocol,omitempty"`
-	Server           string             `json:"server"`
-	TLS              TLSConfig          `json:"tls"`
-	Device           ClientDeviceConfig `json:"device"`
-	MasterSecretFile string             `json:"master_secret_file"`
-	Local            LocalConfig        `json:"local"`
-	SessionPool      SessionPoolConfig  `json:"session_pool"`
-	Network          NetworkConfig      `json:"network"`
-	Logging          LoggingConfig      `json:"logging"`
+	DeploymentID     string              `json:"deployment_id,omitempty"`
+	RelayBufferSize  int                 `json:"relay_buffer_size,omitempty"`
+	Padding          PaddingConfig       `json:"padding,omitempty"`
+	Protocol         ProtocolConfig      `json:"protocol,omitempty"`
+	Server           string              `json:"server"`
+	TLS              TLSConfig           `json:"tls"`
+	Device           ClientDeviceConfig  `json:"device"`
+	MasterSecretFile string              `json:"master_secret_file"`
+	Local            LocalConfig         `json:"local"`
+	SessionPool      SessionPoolConfig   `json:"session_pool"`
+	Session          ClientSessionConfig `json:"session,omitempty"`
+	Network          NetworkConfig       `json:"network"`
+	Logging          LoggingConfig       `json:"logging"`
 }
 
 // TLSConfig contains TLS configuration shared by client and server.
@@ -141,6 +142,22 @@ type SessionConfig struct {
 	ReuseLimit          int `json:"reuse_limit"`
 	HeartbeatMinSeconds int `json:"heartbeat_min_seconds"`
 	HeartbeatMaxSeconds int `json:"heartbeat_max_seconds"`
+
+	// HeartbeatMissLimit is the number of consecutive heartbeat
+	// response timeouts tolerated before a session is torn
+	// down. Zero (or absent) selects the default of 3.
+	HeartbeatMissLimit int `json:"heartbeat_miss_limit,omitempty"`
+}
+
+// ClientSessionConfig contains the client-side session
+// parameters that are local to the client (heartbeat is not
+// negotiated: each side's controller follows its own
+// configuration). All fields are optional; a zero field keeps
+// the compiled default (30s/90s interval, miss limit 3), which
+// preserves the behavior from before these keys existed.
+type ClientSessionConfig struct {
+	HeartbeatMinSeconds int `json:"heartbeat_min_seconds,omitempty"`
+	HeartbeatMaxSeconds int `json:"heartbeat_max_seconds,omitempty"`
 
 	// HeartbeatMissLimit is the number of consecutive heartbeat
 	// response timeouts tolerated before a session is torn
