@@ -11,6 +11,9 @@ import (
 // Each emission carries cumulative totals plus the current gauge
 // values: deltas between consecutive lines can be derived by the
 // reader, and totals stay meaningful even if a line is missed.
+// The async interval peaks in each emission are taken (and
+// re-seeded) by the emission itself, so each line's peak fields
+// describe the interval since the previous line.
 //
 // A nil counters receiver, a nil emit function or a non-positive
 // interval disables the logger: the function returns immediately
@@ -38,7 +41,7 @@ func LogSummaries(
 			return
 
 		case <-ticker.C:
-			emit(c.Snapshot())
+			emit(c.SnapshotForSummary())
 		}
 	}
 }

@@ -47,6 +47,21 @@ type Counters struct {
 	asyncDialsActive          atomic.Int64
 	asyncPendingBufferedBytes atomic.Int64
 
+	// Interval peaks for the three async gauges above: the
+	// maximum value each gauge reached since the previous
+	// summary snapshot took (and re-seeded) them. The gauges
+	// themselves move at millisecond scale while the summary
+	// interval is hundreds of seconds, so a point-in-time read
+	// almost never catches a transient; the peaks make async
+	// activity visible in the summary without changing the
+	// gauges' semantics. Snapshot reads them non-destructively;
+	// SnapshotForSummary takes them (see its doc). Synced from
+	// the lantls repository; the client never emits summaries,
+	// so the peaks are inert on this side.
+	asyncHandlersPeak             atomic.Int64
+	asyncDialsPeak                atomic.Int64
+	asyncPendingBufferedBytesPeak atomic.Int64
+
 	// Frame metrics.
 	framesReceived atomic.Uint64
 	framesSent     atomic.Uint64
@@ -113,6 +128,16 @@ type Snapshot struct {
 	AsyncHandlersActive       int64 `json:"async_handlers_active"`
 	AsyncDialsActive          int64 `json:"async_dials_active"`
 	AsyncPendingBufferedBytes int64 `json:"async_pending_buffered_bytes"`
+
+	// Interval peaks of the three gauges above: the maximum
+	// each gauge reached since the previous summary snapshot.
+	// A plain Snapshot reports the peak observed so far in the
+	// current interval; SnapshotForSummary takes and re-seeds
+	// them (see its doc). Always emitted, zero included, so the
+	// summary line shape is constant.
+	AsyncHandlersPeak             int64 `json:"async_handlers_peak"`
+	AsyncDialsPeak                int64 `json:"async_dials_peak"`
+	AsyncPendingBufferedBytesPeak int64 `json:"async_pending_buffered_bytes_peak"`
 
 	// Frame metrics.
 	FramesReceived uint64 `json:"frames_received"`
@@ -219,7 +244,8 @@ func addCounter(counter *atomic.Uint64, n uint64) {
 	counter.Add(n)
 }
 
-// adjustGauge adjusts a non-negative gauge.
+// adjustGauge adjusts a non-negative gauge and returns the
+// resulting value.
 //
 // The result is clamped to [0, MaxInt64].
 
@@ -228,9 +254,9 @@ func addCounter(counter *atomic.Uint64, n uint64) {
 func adjustGauge(
 	gauge *atomic.Int64,
 	delta int64,
-) {
+) int64 {
 	if delta == 0 {
-		return
+		return gauge.Load()
 	}
 
 	for {
@@ -257,9 +283,28 @@ func adjustGauge(
 		}
 
 		if gauge.CompareAndSwap(current, next) {
+			return next
+		}
+
+	}
+}
+
+// recordPeak raises an interval-peak gauge to value if value is
+// larger than the peak observed so far. Every value a gauge
+// reaches is produced by exactly one adjustGauge call, and that
+// call records its own result here, so the maximum the gauge
+// ever held is always offered to the peak at least once.
+func recordPeak(peak *atomic.Int64, value int64) {
+	for {
+		current := peak.Load()
+
+		if value <= current {
 			return
 		}
 
+		if peak.CompareAndSwap(current, value) {
+			return
+		}
 	}
 }
 
@@ -413,7 +458,9 @@ func (c *Counters) AddAsyncHandlers(delta int64) {
 		return
 	}
 
-	adjustGauge(&c.asyncHandlersActive, delta)
+	if next := adjustGauge(&c.asyncHandlersActive, delta); delta > 0 {
+		recordPeak(&c.asyncHandlersPeak, next)
+	}
 }
 
 // AddAsyncDials adjusts the gauge of async-open establishment
@@ -428,7 +475,9 @@ func (c *Counters) AddAsyncDials(delta int64) {
 		return
 	}
 
-	adjustGauge(&c.asyncDialsActive, delta)
+	if next := adjustGauge(&c.asyncDialsActive, delta); delta > 0 {
+		recordPeak(&c.asyncDialsPeak, next)
+	}
 }
 
 // AddAsyncPendingBufferedBytes adjusts the gauge of early-data
@@ -439,7 +488,9 @@ func (c *Counters) AddAsyncPendingBufferedBytes(delta int64) {
 		return
 	}
 
-	adjustGauge(&c.asyncPendingBufferedBytes, delta)
+	if next := adjustGauge(&c.asyncPendingBufferedBytes, delta); delta > 0 {
+		recordPeak(&c.asyncPendingBufferedBytesPeak, next)
+	}
 }
 
 // IncFramesReceived records an incoming protocol frame.
@@ -678,6 +729,10 @@ func (c *Counters) Snapshot() Snapshot {
 		AsyncDialsActive:          c.asyncDialsActive.Load(),
 		AsyncPendingBufferedBytes: c.asyncPendingBufferedBytes.Load(),
 
+		AsyncHandlersPeak:             c.asyncHandlersPeak.Load(),
+		AsyncDialsPeak:                c.asyncDialsPeak.Load(),
+		AsyncPendingBufferedBytesPeak: c.asyncPendingBufferedBytesPeak.Load(),
+
 		FramesReceived: c.framesReceived.Load(),
 		FramesSent:     c.framesSent.Load(),
 		ProtocolErrors: c.protocolErrors.Load(),
@@ -702,4 +757,42 @@ func (c *Counters) Snapshot() Snapshot {
 		HeartbeatsReceived: c.heartbeatsReceived.Load(),
 		HeartbeatFailures:  c.heartbeatFailures.Load(),
 	}
+}
+
+// SnapshotForSummary returns a snapshot for periodic summary
+// emission. It behaves like Snapshot except for the three async
+// interval peaks: each peak field carries the maximum its gauge
+// reached since the previous SnapshotForSummary call, and the
+// stored peak is atomically re-seeded with the gauge's current
+// value so the next interval starts from the level in effect at
+// this boundary.
+//
+// Re-seeding with the current value (rather than zero) is
+// deliberate: the peak means "the highest level in effect during
+// the interval", and a gauge that stays elevated across a
+// boundary — exactly the stuck-handler residue these gauges
+// exist to expose — must keep reporting that elevation in every
+// interval it spans. Resetting to zero would hide a sustained
+// level in any interval where the gauge never rises further.
+//
+// A spike racing the take may be attributed to the following
+// interval instead of this one, but it is never lost: the
+// adjust that produced it records it into the fresh peak.
+//
+// A nil receiver returns a zero-valued snapshot.
+func (c *Counters) SnapshotForSummary() Snapshot {
+	if c == nil {
+		return Snapshot{}
+	}
+
+	snap := c.Snapshot()
+
+	snap.AsyncHandlersPeak = c.asyncHandlersPeak.Swap(
+		c.asyncHandlersActive.Load())
+	snap.AsyncDialsPeak = c.asyncDialsPeak.Swap(
+		c.asyncDialsActive.Load())
+	snap.AsyncPendingBufferedBytesPeak = c.asyncPendingBufferedBytesPeak.Swap(
+		c.asyncPendingBufferedBytes.Load())
+
+	return snap
 }
