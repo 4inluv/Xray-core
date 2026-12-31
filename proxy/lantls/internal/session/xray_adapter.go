@@ -12,6 +12,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/xtls/xray-core/proxy/lantls/internal/config"
 	"github.com/xtls/xray-core/proxy/lantls/internal/cryptox"
@@ -80,7 +81,7 @@ func NewClientWithMaterial(
 	}
 	cfgCopy := *cfg
 	cfg = &cfgCopy
-	if err := cfg.ApplyV2Defaults(); err != nil {
+	if err := cfg.ApplyDefaults(); err != nil {
 		return nil, err
 	}
 
@@ -103,7 +104,7 @@ func NewClientWithMaterial(
 
 	effective, err := protocol.DeploymentWireSecret(
 		append([]byte(nil), masterSecret...),
-		cfg.DeploymentID,
+		cfg.Identity.DeploymentID,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("derive deployment wire secret: %w", err)
@@ -119,10 +120,13 @@ func NewClientWithMaterial(
 		)
 	}
 
+	dialer := transport.NewClientDialer()
+	dialer.SetKeepAlive(time.Duration(cfg.Transport.Network.TCPKeepaliveSeconds) * time.Second)
+
 	return &Client{
 		cfg:          cfg,
 		tlsConfig:    tlsClone,
-		dialer:       transport.NewClientDialer(),
+		dialer:       dialer,
 		masterSecret: effective,
 		privateKey:   append(ed25519.PrivateKey(nil), privateKey...),
 	}, nil

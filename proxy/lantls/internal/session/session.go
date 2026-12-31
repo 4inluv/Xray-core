@@ -223,7 +223,7 @@ func NewServer(
 	}
 	cfgCopy := *cfg
 	cfg = &cfgCopy
-	if err := cfg.ApplyV2Defaults(); err != nil {
+	if err := cfg.ApplyDefaults(); err != nil {
 		return nil, err
 	}
 
@@ -232,7 +232,7 @@ func NewServer(
 	}
 
 	masterSecret, err := cryptox.LoadMasterSecret(
-		cfg.MasterSecretFile,
+		cfg.Identity.MasterSecretFile,
 	)
 
 	if err != nil {
@@ -242,7 +242,7 @@ func NewServer(
 		)
 	}
 
-	effective, err := protocol.DeploymentWireSecret(masterSecret, cfg.DeploymentID)
+	effective, err := protocol.DeploymentWireSecret(masterSecret, cfg.Identity.DeploymentID)
 	clear(masterSecret)
 	if err != nil {
 		return nil, fmt.Errorf("derive deployment wire secret: %w", err)
@@ -251,10 +251,10 @@ func NewServer(
 
 	deviceKeys := make(
 		map[byte]ed25519.PublicKey,
-		len(cfg.Devices),
+		len(cfg.Identity.Devices),
 	)
 
-	for _, device := range cfg.Devices {
+	for _, device := range cfg.Identity.Devices {
 		if !device.Enabled {
 			continue
 		}
@@ -316,7 +316,7 @@ func NewServer(
 		nonceCache:   nonceCache,
 		sessionSlots: make(
 			chan struct{},
-			cfg.Protocol.MaxSessions,
+			cfg.Session.MaxSessions,
 		),
 	}, nil
 }
@@ -359,7 +359,7 @@ func (s *Server) Serve(
 	}
 
 	handshakeTimeout := time.Duration(
-		s.cfg.Network.HandshakeTimeoutSeconds,
+		s.cfg.Transport.Network.HandshakeTimeoutSeconds,
 	) * time.Second
 
 	tlsListener, err := transport.NewTLSListener(
@@ -421,7 +421,7 @@ func (s *Server) handleConnection(
 	}
 
 	timeout := time.Duration(
-		s.cfg.Network.HandshakeTimeoutSeconds,
+		s.cfg.Transport.Network.HandshakeTimeoutSeconds,
 	) * time.Second
 
 	if timeout > 0 {
@@ -445,7 +445,7 @@ func (s *Server) handleConnection(
 		// (design v0.4 sections 2 and 3).
 		s.counters.IncAuthenticationFailures()
 
-		if s.cfg.Fallback.Enabled {
+		if s.cfg.Listen.Fallback.Enabled {
 			s.counters.IncFallbackConnections()
 		}
 
@@ -635,17 +635,17 @@ func (s *Server) runFallback(
 	conn *tls.Conn,
 	buffered []byte,
 ) {
-	if !s.cfg.Fallback.Enabled {
+	if !s.cfg.Listen.Fallback.Enabled {
 		return
 	}
 
-	address := s.cfg.Fallback.Address
+	address := s.cfg.Listen.Fallback.Address
 	if address == "" {
 		address = config.DefaultFallbackAddress
 	}
 
 	dialTimeout := time.Duration(
-		s.cfg.Network.DialTimeoutSeconds,
+		s.cfg.Transport.Network.DialTimeoutSeconds,
 	) * time.Second
 
 	if dialTimeout <= 0 {
@@ -653,7 +653,8 @@ func (s *Server) runFallback(
 	}
 
 	dialer := &net.Dialer{
-		Timeout: dialTimeout,
+		Timeout:   dialTimeout,
+		KeepAlive: time.Duration(s.cfg.Transport.Network.TCPKeepaliveSeconds) * time.Second,
 	}
 
 	rawBackend, err := dialer.DialContext(ctx, "tcp", address)
@@ -683,7 +684,7 @@ func (s *Server) runFallback(
 	defer stop()
 	results := make(chan error, 2)
 	copyDirection := func(dst, src *tls.Conn) {
-		_, err := relay.Copy(dst, src, s.cfg.RelayBufferSize)
+		_, err := relay.Copy(dst, src, s.cfg.Flow.RelayBufferBytes)
 		if err == nil {
 			err = dst.CloseWrite()
 		}
@@ -714,13 +715,13 @@ func runServerSession(
 		)
 	}
 
-	maxFrame := s.cfg.Protocol.MaxFrameSize
+	maxFrame := s.cfg.Flow.MaxFrameBytes
 	if maxFrame <= 0 {
 		maxFrame = protocol.DefaultMaxFrameSize
 	}
 
 	// Settings negotiation happens before the session takes over.
-	timeout := time.Duration(s.cfg.Network.HandshakeTimeoutSeconds) * time.Second
+	timeout := time.Duration(s.cfg.Transport.Network.HandshakeTimeoutSeconds) * time.Second
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
@@ -748,7 +749,7 @@ func runServerSession(
 	if clientSettings.V2 != nil && clientSettings.MaxVersion < 2 {
 		return fmt.Errorf("v2 settings from protocol v1 client")
 	}
-	if clientSettings.MaxVersion < byte(s.cfg.Protocol.MinVersion) {
+	if clientSettings.MaxVersion < byte(s.cfg.Session.MinProtocolVersion) {
 		return ErrUnsupportedProtocolVersion
 	}
 
@@ -760,22 +761,22 @@ func runServerSession(
 		// enabled when absent); they were previously
 		// hardcoded on, which left deployment and rollback
 		// without a configuration gate (rework round 2).
-		AsyncOpen: s.cfg.Protocol.AsyncOpenEnabled(),
+		AsyncOpen: s.cfg.Session.Open.AsyncEnabled(),
 		// Normalized at construction: optimistic open is
 		// meaningless (and a validation error) without async
 		// open beneath it, so an optimistic_open=true /
 		// async_open=false configuration must not fail every
 		// negotiation — it simply offers async off, both off.
-		OptimisticOpen: s.cfg.Protocol.OptimisticOpenEnabled() && s.cfg.Protocol.AsyncOpenEnabled(),
-		V2:             advertiseV2(s.cfg.Protocol, s.cfg.Padding),
+		OptimisticOpen: s.cfg.Session.Open.OptimisticEnabled(),
+		V2:             advertiseV2(s.cfg.Flow, s.cfg.Transport.Padding),
 		IdleTimeoutSeconds: uint32(
 			s.cfg.Session.IdleTimeoutSeconds,
 		),
 		MaxStreams: uint32(
-			s.cfg.Protocol.MaxStreamsPerSession,
+			s.cfg.Session.MaxConcurrentStreams,
 		),
 		ReuseLimit: uint32(
-			s.cfg.Session.ReuseLimit,
+			s.cfg.Session.MaxTotalStreams,
 		),
 	}
 
@@ -847,7 +848,8 @@ func runServerSession(
 	if err := conn.SetDeadline(time.Time{}); err != nil {
 		return err
 	}
-	options := makeSessionOptions(s.cfg.Protocol, s.cfg.Padding, s.cfg.RelayBufferSize, negotiated.V2, peer)
+	options := makeSessionOptions(s.cfg.Flow, s.cfg.Transport.Padding, s.cfg.Flow.RelayBufferBytes,
+		s.cfg.Session.Open.ResolvedMaxPendingStreams(int(negotiated.MaxStreams)), negotiated.V2, peer)
 
 	lifetime := time.Duration(
 		s.cfg.Session.MaxLifetimeSeconds,
@@ -876,7 +878,7 @@ func runServerSession(
 	sess.asyncOpen.Store(negotiated.AsyncOpen)
 	sess.optimisticOpen.Store(negotiated.OptimisticOpen)
 	sess.SetCounters(s.counters)
-	sess.ctx = egress.WithPolicy(sess.ctx, s.cfg.EgressAllow, s.counters)
+	sess.ctx = egress.WithPolicy(sess.ctx, s.cfg.Egress.Allow, s.counters)
 
 	s.mu.RLock()
 	handler := s.streamHandler
@@ -891,7 +893,7 @@ func runServerSession(
 		}
 	}
 
-	attachSessionControllers(sess, serverHeartbeatParams(s.cfg.Session))
+	attachSessionControllers(sess, serverHeartbeatParams(s.cfg.Session.Heartbeat))
 
 	if s.cfg.UDP.Enabled {
 		idle := time.Duration(
@@ -905,7 +907,7 @@ func runServerSession(
 		if mgr, err := NewUDPServerManager(sess, idle); err == nil {
 			// The constructor attaches mgr. Install limits before launch.
 			mgr.maxAssociations = s.cfg.UDP.MaxAssociations
-			mgr.maxDatagramSize = s.cfg.UDP.MaxDatagramSize
+			mgr.maxDatagramSize = s.cfg.UDP.MaxDatagramBytes
 
 			defer mgr.Close()
 
@@ -971,21 +973,21 @@ func (p heartbeatParams) resolve() heartbeatParams {
 // configuration into heartbeat controller settings. The
 // response timeout has no configuration key (it is a fixed
 // mechanism parameter) and stays at the compiled default.
-func serverHeartbeatParams(cfg config.SessionConfig) heartbeatParams {
+func serverHeartbeatParams(cfg config.HeartbeatConfig) heartbeatParams {
 	return heartbeatParams{
-		minInterval: time.Duration(cfg.HeartbeatMinSeconds) * time.Second,
-		maxInterval: time.Duration(cfg.HeartbeatMaxSeconds) * time.Second,
-		missLimit:   cfg.HeartbeatMissLimit,
+		minInterval: time.Duration(cfg.MinIntervalSeconds) * time.Second,
+		maxInterval: time.Duration(cfg.MaxIntervalSeconds) * time.Second,
+		missLimit:   cfg.MaxMisses,
 	}
 }
 
 // clientHeartbeatParams converts the client session
 // configuration into heartbeat controller settings.
-func clientHeartbeatParams(cfg config.ClientSessionConfig) heartbeatParams {
+func clientHeartbeatParams(cfg config.HeartbeatConfig) heartbeatParams {
 	return heartbeatParams{
-		minInterval: time.Duration(cfg.HeartbeatMinSeconds) * time.Second,
-		maxInterval: time.Duration(cfg.HeartbeatMaxSeconds) * time.Second,
-		missLimit:   cfg.HeartbeatMissLimit,
+		minInterval: time.Duration(cfg.MinIntervalSeconds) * time.Second,
+		maxInterval: time.Duration(cfg.MaxIntervalSeconds) * time.Second,
+		missLimit:   cfg.MaxMisses,
 	}
 }
 
@@ -1086,7 +1088,7 @@ func NewClient(
 	}
 	cfgCopy := *cfg
 	cfg = &cfgCopy
-	if err := cfg.ApplyV2Defaults(); err != nil {
+	if err := cfg.ApplyDefaults(); err != nil {
 		return nil, err
 	}
 
@@ -1095,7 +1097,7 @@ func NewClient(
 	}
 
 	masterSecret, err := cryptox.LoadMasterSecret(
-		cfg.MasterSecretFile,
+		cfg.Identity.MasterSecretFile,
 	)
 	if err != nil {
 		return nil, fmt.Errorf(
@@ -1104,7 +1106,7 @@ func NewClient(
 		)
 	}
 
-	effective, err := protocol.DeploymentWireSecret(masterSecret, cfg.DeploymentID)
+	effective, err := protocol.DeploymentWireSecret(masterSecret, cfg.Identity.DeploymentID)
 	clear(masterSecret)
 	if err != nil {
 		return nil, fmt.Errorf("derive deployment wire secret: %w", err)
@@ -1112,7 +1114,7 @@ func NewClient(
 	masterSecret = effective
 
 	privateKey, err := loadPrivateKey(
-		cfg.Device.PrivateKeyFile,
+		cfg.Identity.Device.PrivateKeyFile,
 	)
 	if err != nil {
 		clear(masterSecret)
@@ -1134,10 +1136,13 @@ func NewClient(
 		)
 	}
 
+	dialer := transport.NewClientDialer()
+	dialer.SetKeepAlive(time.Duration(cfg.Transport.Network.TCPKeepaliveSeconds) * time.Second)
+
 	return &Client{
 		cfg:          cfg,
 		tlsConfig:    tlsClone,
-		dialer:       transport.NewClientDialer(),
+		dialer:       dialer,
 		masterSecret: masterSecret,
 		privateKey:   privateKey,
 	}, nil
@@ -1231,7 +1236,7 @@ func (c *Client) StartPool(
 		)
 	}
 
-	maxFrame := c.cfg.Protocol.MaxFrameSize
+	maxFrame := c.cfg.Flow.MaxFrameBytes
 
 	factory := func(
 		fctx context.Context,
@@ -1241,16 +1246,16 @@ func (c *Client) StartPool(
 
 	poolCfg := DefaultSessionPoolConfig()
 
-	if c.cfg.SessionPool.MinSessions > 0 {
-		poolCfg.MinWarmSessions = c.cfg.SessionPool.MinSessions
+	if c.cfg.Session.Pool.MinSessions > 0 {
+		poolCfg.MinWarmSessions = c.cfg.Session.Pool.MinSessions
 	}
 
-	if c.cfg.SessionPool.MaxSessions > 0 {
-		poolCfg.MaxSessions = c.cfg.SessionPool.MaxSessions
+	if c.cfg.Session.Pool.MaxSessions > 0 {
+		poolCfg.MaxSessions = c.cfg.Session.Pool.MaxSessions
 	}
 
-	if c.cfg.SessionPool.MaxStreamsPerSession > 0 {
-		poolCfg.MaxStreamsPerSession = c.cfg.SessionPool.MaxStreamsPerSession
+	if c.cfg.Session.Pool.MaxConcurrentStreams > 0 {
+		poolCfg.MaxStreamsPerSession = c.cfg.Session.Pool.MaxConcurrentStreams
 	}
 
 	pool, err := NewSessionPool(runCtx, factory, poolCfg)
@@ -1267,7 +1272,7 @@ func (c *Client) StartPool(
 	c.pool = pool
 	c.mu.Unlock()
 
-	if c.cfg.SessionPool.Prewarm {
+	if c.cfg.Session.Pool.Prewarm {
 		if err := pool.Warmup(runCtx); err != nil {
 			return nil, fmt.Errorf(
 				"warm up session pool: %w",
@@ -1348,7 +1353,7 @@ func (c *Client) markColdOptimisticFailed() {
 // be confirmed by the correction (UDP_CLOSE, async open) are
 // never inherited from the provisional values.
 func provisionalServerSettings(cfg *config.ClientConfig) ServerSettings {
-	local := advertiseV2(cfg.Protocol, cfg.Padding)
+	local := advertiseV2(cfg.Flow, cfg.Transport.Padding)
 
 	return ServerSettings{
 		IdleTimeoutSeconds: DefaultIdleTimeoutSeconds,
@@ -1470,7 +1475,7 @@ func (c *Client) connectAuthenticated(
 	codec *protocol.CommandCodec,
 ) (transport.ClientConnection, func() bool, error) {
 	dialTimeout := time.Duration(
-		c.cfg.Network.DialTimeoutSeconds,
+		c.cfg.Transport.Network.DialTimeoutSeconds,
 	) * time.Second
 
 	if dialTimeout <= 0 {
@@ -1479,10 +1484,10 @@ func (c *Client) connectAuthenticated(
 
 	conn, err := c.dialer.Dial(
 		ctx,
-		c.cfg.Server,
+		c.cfg.Server.Address,
 		c.tlsConfig,
 		dialTimeout,
-		c.cfg.TLS.Fingerprint,
+		c.cfg.Transport.TLS.Fingerprint,
 		c.dialFunc,
 	)
 	if err != nil {
@@ -1495,7 +1500,7 @@ func (c *Client) connectAuthenticated(
 	// Keep authentication + Settings bounded and cancelable.
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 
-	timeout := time.Duration(c.cfg.Network.HandshakeTimeoutSeconds) * time.Second
+	timeout := time.Duration(c.cfg.Transport.Network.HandshakeTimeoutSeconds) * time.Second
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
@@ -1556,7 +1561,7 @@ func (c *Client) dialSessionSync(
 		return nil, false, err
 	}
 
-	local := advertiseV2(c.cfg.Protocol, c.cfg.Padding)
+	local := advertiseV2(c.cfg.Flow, c.cfg.Transport.Padding)
 
 	first := ClientSettings{
 		ClientName: "lantls-client",
@@ -1665,17 +1670,11 @@ func (c *Client) dialSessionSync(
 		local = nil
 	}
 
-	if serverSettings.V2 == nil && c.cfg.Protocol.MinVersion >= 2 {
-		_ = conn.Close()
-		stop()
-		return nil, false, ErrUnsupportedProtocolVersion
-	}
-
 	if err := finishDial(ctx, conn, stop); err != nil {
 		return nil, false, err
 	}
 
-	options := makeSessionOptions(c.cfg.Protocol, c.cfg.Padding, c.cfg.RelayBufferSize, local, serverSettings.V2)
+	options := makeSessionOptions(c.cfg.Flow, c.cfg.Transport.Padding, c.cfg.Flow.RelayBufferBytes, 0, local, serverSettings.V2)
 
 	lifetime := time.Duration(
 		protocol.DefaultMaxLifetimeSeconds,
@@ -1699,7 +1698,7 @@ func (c *Client) dialSessionSync(
 	sess.optimisticOpen.Store(serverSettings.OptimisticOpen)
 	c.recordNegotiation(serverSettings)
 
-	attachSessionControllers(sess, clientHeartbeatParams(c.cfg.Session))
+	attachSessionControllers(sess, clientHeartbeatParams(c.cfg.Session.Heartbeat))
 	sess.launch()
 
 	return sess, false, nil
@@ -1733,7 +1732,7 @@ func (c *Client) dialSessionOptimistic(
 		return nil, err
 	}
 
-	local := advertiseV2(c.cfg.Protocol, c.cfg.Padding)
+	local := advertiseV2(c.cfg.Flow, c.cfg.Transport.Padding)
 
 	settingsFrame, err := NewClientSettingsFrame(ClientSettings{
 		ClientName: "lantls-client",
@@ -1764,7 +1763,7 @@ func (c *Client) dialSessionOptimistic(
 		return nil, err
 	}
 
-	options := makeSessionOptions(c.cfg.Protocol, c.cfg.Padding, c.cfg.RelayBufferSize, local, cached.V2)
+	options := makeSessionOptions(c.cfg.Flow, c.cfg.Transport.Padding, c.cfg.Flow.RelayBufferBytes, 0, local, cached.V2)
 
 	lifetime := time.Duration(
 		protocol.DefaultMaxLifetimeSeconds,
@@ -1849,7 +1848,7 @@ func (c *Client) dialSessionOptimistic(
 		}
 	}
 
-	attachSessionControllers(sess, clientHeartbeatParams(c.cfg.Session))
+	attachSessionControllers(sess, clientHeartbeatParams(c.cfg.Session.Heartbeat))
 	sess.launch()
 
 	return sess, nil

@@ -17,15 +17,16 @@ import (
 
 func TestEgressAllowConfig(t *testing.T) {
 	var cfg ServerConfig
-	if err := json.Unmarshal([]byte(`{"egress_allow":["10.0.0.1/32","fd00::/64"]}`), &cfg); err != nil || len(cfg.EgressAllow) != 2 {
+	if err := json.Unmarshal([]byte(`{"egress":{"allow":["10.0.0.1/32","fd00::/64"]}}`), &cfg); err != nil || len(cfg.Egress.Allow) != 2 {
 		t.Fatalf("CIDRs: %v", err)
 	}
-	if err := json.Unmarshal([]byte(`{"egress_allow":["example.org"]}`), &cfg); err == nil {
+	if err := json.Unmarshal([]byte(`{"egress":{"allow":["example.org"]}}`), &cfg); err == nil {
 		t.Fatal("accepted a domain exception")
 	}
 	for _, cidr := range []string{"10.0.0.1/8", "::ffff:10.0.0.1/128"} {
-		cfg.EgressAllow = []netip.Prefix{netip.MustParsePrefix(cidr)}
-		if err := ValidateServer(&cfg); err == nil || !strings.Contains(err.Error(), "egress_allow") {
+		full := productionServerConfig()
+		full.Egress.Allow = []netip.Prefix{netip.MustParsePrefix(cidr)}
+		if err := ValidateServer(full); err == nil || !strings.Contains(err.Error(), "egress.allow") {
 			t.Fatalf("%s: %v", cidr, err)
 		}
 	}

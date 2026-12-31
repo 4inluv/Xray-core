@@ -50,6 +50,12 @@ type DialFunc func(ctx context.Context, network string, address string) (net.Con
 type ClientDialer struct {
 	utlsCache utls.ClientSessionCache
 	stdCache  tls.ClientSessionCache
+
+	// keepAlive is the TCP keepalive period applied to
+	// connections this dialer originates itself (a rawDial
+	// supplied by an embedder owns its socket and its
+	// keepalive). Zero selects the default.
+	keepAlive time.Duration
 }
 
 // NewClientDialer creates a dialer with fresh resumption state.
@@ -58,6 +64,25 @@ func NewClientDialer() *ClientDialer {
 		utlsCache: utls.NewLRUClientSessionCache(128),
 		stdCache:  tls.NewLRUClientSessionCache(128),
 	}
+}
+
+// SetKeepAlive sets the TCP keepalive period for connections
+// originated by this dialer (the transport.network.
+// tcp_keepalive_seconds configuration key). It must be called
+// before dialing starts. A non-positive value restores the
+// default.
+func (d *ClientDialer) SetKeepAlive(keepAlive time.Duration) {
+	if keepAlive < 0 {
+		keepAlive = 0
+	}
+	d.keepAlive = keepAlive
+}
+
+func (d *ClientDialer) keepAliveOrDefault() time.Duration {
+	if d.keepAlive > 0 {
+		return d.keepAlive
+	}
+	return defaultKeepAlive
 }
 
 // chromeClientHelloID is the fallback uTLS fingerprint, used only
@@ -241,7 +266,7 @@ func (d *ClientDialer) dialStd(
 	if rawDial != nil {
 		conn, err = DialTLSWithDialFunc(ctx, address, tlsConfig, timeout, rawDial)
 	} else {
-		conn, err = DialTLS(ctx, address, tlsConfig, timeout)
+		conn, err = DialTLSWithKeepAlive(ctx, address, tlsConfig, timeout, d.keepAliveOrDefault())
 	}
 
 	if err != nil {
@@ -297,7 +322,7 @@ func (d *ClientDialer) dialUTLS(
 	} else {
 		netDialer := &net.Dialer{
 			Timeout:   timeout,
-			KeepAlive: 60 * time.Second,
+			KeepAlive: d.keepAliveOrDefault(),
 			Control:   dialControl,
 		}
 

@@ -450,7 +450,7 @@ func TestPaddingCorrectionRebuildsSustained(t *testing.T) {
 	// Created prefix (no sustained state); correction to
 	// sustained must build it.
 	padCfg := config.PaddingConfig{Mode: "sustained", MaxOverheadPercent: 25}
-	opts := makeSessionOptions(config.ProtocolConfig{}, padCfg, 4096, localSustained, peerPrefix)
+	opts := makeSessionOptions(config.FlowConfig{}, padCfg, 4096, 0, localSustained, peerPrefix)
 	sess := correctionSessionWithOptions(t, opts)
 	if sess.sustainedPad.Load() != nil {
 		t.Fatal("sustained state present before correction")
@@ -461,7 +461,7 @@ func TestPaddingCorrectionRebuildsSustained(t *testing.T) {
 	}
 
 	// Created sustained; correction to prefix must clear it.
-	opts2 := makeSessionOptions(config.ProtocolConfig{}, padCfg, 4096, localSustained, peerSustained)
+	opts2 := makeSessionOptions(config.FlowConfig{}, padCfg, 4096, 0, localSustained, peerSustained)
 	sess2 := correctionSessionWithOptions(t, opts2)
 	if sess2.sustainedPad.Load() == nil {
 		t.Fatal("sustained state missing at construction")

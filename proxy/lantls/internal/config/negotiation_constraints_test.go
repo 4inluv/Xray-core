@@ -17,56 +17,63 @@ import "testing"
 // negotiation constraints are enforced at this layer.
 func productionServerConfig() *ServerConfig {
 	return &ServerConfig{
-		DeploymentID:     "sg",
-		RelayBufferSize:  262144,
-		Listen:           "127.0.0.1:54331",
-		MasterSecretFile: "./keys/master_secret.b64",
-		Devices: []DeviceConfig{
-			{ID: 1, Name: "pc", Enabled: true, PublicKeyFile: "./keys/device_1_public.pem"},
-			{ID: 2, Name: "phone", Enabled: true, PublicKeyFile: "./keys/device_2_public.pem"},
+		ConfigVersion: CurrentConfigVersion,
+		Listen: ServerListenConfig{
+			Address: "127.0.0.1:54331",
+			Fallback: FallbackConfig{
+				Enabled: true,
+				Address: "[::1]:8443",
+			},
 		},
-		TLS: TLSConfig{
-			CertFile:   "./certs/server.crt",
-			KeyFile:    "./certs/server.key",
-			MinVersion: "1.3",
-			MaxVersion: "1.3",
+		Identity: ServerIdentity{
+			DeploymentID:     "sg",
+			MasterSecretFile: "./keys/master_secret.b64",
+			Devices: []DeviceConfig{
+				{ID: 1, Name: "pc", Enabled: true, PublicKeyFile: "./keys/device_1_public.pem"},
+				{ID: 2, Name: "phone", Enabled: true, PublicKeyFile: "./keys/device_2_public.pem"},
+			},
 		},
-		Protocol: ProtocolConfig{
-			MinVersion:           1,
-			MaxFrameSize:         1048576,
-			MaxStreamsPerSession: 64,
+		Transport: ServerTransport{
+			TLS: ServerTLSConfig{
+				CertFile:   "./certs/server.crt",
+				KeyFile:    "./certs/server.key",
+				MinVersion: "1.3",
+				MaxVersion: "1.3",
+			},
+			Network: NetworkConfig{
+				DialTimeoutSeconds:      10,
+				HandshakeTimeoutSeconds: 10,
+				TCPKeepaliveSeconds:     60,
+			},
+		},
+		Session: ServerSessionConfig{
+			IdleTimeoutSeconds:   300,
+			MaxLifetimeSeconds:   21600,
 			MaxSessions:          128,
-			MaxBufferPerStream:   8388608,
-			MaxBufferPerSession:  16777216,
-			InitialStreamWindow:  8388608,
-			InitialSessionWindow: 16777216,
+			MaxConcurrentStreams: 64,
+			MaxTotalStreams:      2048,
+			MinProtocolVersion:   1,
+			Heartbeat: HeartbeatConfig{
+				MinIntervalSeconds: 30,
+				MaxIntervalSeconds: 90,
+				MaxMisses:          3,
+			},
 		},
-		Session: SessionConfig{
-			IdleTimeoutSeconds:  300,
-			MaxLifetimeSeconds:  21600,
-			ReuseLimit:          2048,
-			HeartbeatMinSeconds: 30,
-			HeartbeatMaxSeconds: 90,
-			HeartbeatMissLimit:  3,
-		},
-		Network: NetworkConfig{
-			DialTimeoutSeconds:      10,
-			HandshakeTimeoutSeconds: 10,
-			TCPKeepaliveSeconds:     60,
+		Flow: FlowConfig{
+			StreamWindowBytes:     8388608,
+			SessionWindowBytes:    16777216,
+			MaxStreamBufferBytes:  8388608,
+			MaxSessionBufferBytes: 16777216,
+			MaxFrameBytes:         1048576,
+			RelayBufferBytes:      262144,
 		},
 		UDP: UDPConfig{
 			Enabled:            true,
-			MaxDatagramSize:    65507,
+			MaxDatagramBytes:   65507,
 			IdleTimeoutSeconds: 60,
 			MaxAssociations:    256,
 		},
-		Fallback: FallbackConfig{
-			Enabled: true,
-			Address: "[::1]:8443",
-		},
-		Logging: LoggingConfig{
-			Level:                  "info",
-			CountersOnly:           true,
+		Observability: ObservabilityConfig{
 			SummaryIntervalSeconds: 600,
 		},
 	}
@@ -84,7 +91,7 @@ func TestValidateServerProductionShape(t *testing.T) {
 
 // TestValidateServerNegotiationConstraints verifies that the
 // constraints the negotiation layer enforces
-// (ServerSettings.Validate) are now rejected at configuration
+// (ServerSettings.Validate) are rejected at configuration
 // load time with the constraint source named, instead of
 // passing validation and failing every negotiation at
 // runtime.
@@ -97,29 +104,29 @@ func TestValidateServerNegotiationConstraints(t *testing.T) {
 		{
 			"streams at negotiation cap",
 			func(c *ServerConfig) {
-				c.Protocol.MaxStreamsPerSession = 4096
-				c.Session.ReuseLimit = 4096
+				c.Session.MaxConcurrentStreams = 4096
+				c.Session.MaxTotalStreams = 4096
 			},
 			false,
 		},
 		{
 			"streams above negotiation cap",
-			func(c *ServerConfig) { c.Protocol.MaxStreamsPerSession = 4097 },
+			func(c *ServerConfig) { c.Session.MaxConcurrentStreams = 4097 },
 			true,
 		},
 		{
 			"streams at old config cap",
-			func(c *ServerConfig) { c.Protocol.MaxStreamsPerSession = 65536 },
+			func(c *ServerConfig) { c.Session.MaxConcurrentStreams = 65536 },
 			true,
 		},
 		{
-			"reuse below streams",
-			func(c *ServerConfig) { c.Session.ReuseLimit = 32 },
+			"total below concurrent",
+			func(c *ServerConfig) { c.Session.MaxTotalStreams = 32 },
 			true,
 		},
 		{
-			"reuse equal to streams",
-			func(c *ServerConfig) { c.Session.ReuseLimit = 64 },
+			"total equal to concurrent",
+			func(c *ServerConfig) { c.Session.MaxTotalStreams = 64 },
 			false,
 		},
 		{
@@ -133,7 +140,7 @@ func TestValidateServerNegotiationConstraints(t *testing.T) {
 			true,
 		},
 		{
-			"idle timeout zero selects runtime default",
+			"idle timeout zero selects the default",
 			func(c *ServerConfig) { c.Session.IdleTimeoutSeconds = 0 },
 			false,
 		},

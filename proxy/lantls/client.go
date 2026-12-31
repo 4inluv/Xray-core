@@ -92,39 +92,42 @@ func NewClient(ctx context.Context, config *ClientConfig) (*Client, error) {
 	server := stdnet.JoinHostPort(config.Address, strconv.Itoa(int(config.Port)))
 
 	lcfg := &lconfig.ClientConfig{
-		DeploymentID: config.DeploymentId,
-		Server:       server,
-		TLS: lconfig.TLSConfig{
-			Enabled:     true,
-			ServerName:  serverName,
-			MinVersion:  "1.3",
-			MaxVersion:  "1.3",
-			Fingerprint: fingerprint,
+		Server: lconfig.ServerTargetConfig{Address: server},
+		Identity: lconfig.ClientIdentity{
+			DeploymentID: config.DeploymentId,
+			Device: lconfig.ClientDeviceConfig{
+				ID: int(config.DeviceId),
+			},
 		},
-		Device: lconfig.ClientDeviceConfig{
-			ID: int(config.DeviceId),
+		Transport: lconfig.ClientTransport{
+			TLS: lconfig.ClientTLSConfig{
+				Enabled:     true,
+				ServerName:  serverName,
+				MinVersion:  "1.3",
+				MaxVersion:  "1.3",
+				Fingerprint: fingerprint,
+			},
+			Network: lconfig.NetworkConfig{
+				DialTimeoutSeconds:      10,
+				HandshakeTimeoutSeconds: 10,
+				TCPKeepaliveSeconds:     60,
+			},
 		},
-		// Pool sizes come from the config package's single
-		// default definition, not literals, so this adapter
-		// cannot drift from the standalone client again.
-		SessionPool: lconfig.SessionPoolConfig{
-			MinSessions:          lconfig.DefaultPoolMinSessions,
-			MaxSessions:          lconfig.DefaultPoolMaxSessions,
-			MaxStreamsPerSession: lconfig.DefaultPoolMaxStreamsPerSession,
-			Prewarm:              lconfig.DefaultPoolPrewarm,
-		},
-		Network: lconfig.NetworkConfig{
-			DialTimeoutSeconds:      10,
-			HandshakeTimeoutSeconds: 10,
-			TCPKeepaliveSeconds:     60,
-		},
-		Logging: lconfig.LoggingConfig{
-			Level:        "info",
-			CountersOnly: true,
+		Session: lconfig.ClientSessionConfig{
+			// Pool sizes come from the config package's
+			// single default definition, not literals, so
+			// this adapter cannot drift from the standalone
+			// client again.
+			Pool: lconfig.PoolConfig{
+				MinSessions:          lconfig.DefaultPoolMinSessions,
+				MaxSessions:          lconfig.DefaultPoolMaxSessions,
+				MaxConcurrentStreams: lconfig.DefaultPoolMaxStreamsPerSession,
+				Prewarm:              lconfig.DefaultPoolPrewarm,
+			},
 		},
 	}
 
-	tlsConfig, err := ltransport.NewClientTLSConfig(lcfg.TLS)
+	tlsConfig, err := ltransport.NewClientTLSConfig(lcfg.Transport.TLS)
 	if err != nil {
 		return nil, errors.New("failed to build lantls TLS config").Base(err)
 	}
@@ -160,8 +163,8 @@ func NewClient(ctx context.Context, config *ClientConfig) (*Client, error) {
 		}
 		c.inner = inner
 	case fileKey && fileSecret && !inlineKey && !inlineSecret:
-		lcfg.MasterSecretFile = config.MasterSecretFile
-		lcfg.Device.PrivateKeyFile = config.DevicePrivateKeyFile
+		lcfg.Identity.MasterSecretFile = config.MasterSecretFile
+		lcfg.Identity.Device.PrivateKeyFile = config.DevicePrivateKeyFile
 
 		inner, err := lsession.NewClient(lcfg, tlsConfig)
 		if err != nil {

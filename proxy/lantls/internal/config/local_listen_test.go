@@ -10,23 +10,34 @@ package config
 
 import "testing"
 
+// TestLocalListenRequiresExplicitOptIn exercises the client
+// listen.address loopback rule through ValidateClient: literal
+// loopback addresses pass, everything else needs the explicit
+// listen.allow_non_loopback opt-in, and an invalid port is
+// rejected either way.
 func TestLocalListenRequiresExplicitOptIn(t *testing.T) {
 	for _, addr := range []string{"127.0.0.1:1080", "127.1.2.3:1080", "[::1]:1080", "[::ffff:127.0.0.1]:1080"} {
-		if err := validateLocalListen(LocalConfig{Listen: addr}); err != nil {
+		cfg := validClientConfig()
+		cfg.Listen.Address = addr
+		if err := ValidateClient(cfg); err != nil {
 			t.Errorf("%s: %v", addr, err)
 		}
 	}
 	for _, addr := range []string{":1080", "0.0.0.0:1080", "[::]:1080", "192.168.1.3:1080", "[2001:db8::1]:1080", "localhost:1080"} {
-		c := LocalConfig{Listen: addr}
-		if validateLocalListen(c) == nil {
+		cfg := validClientConfig()
+		cfg.Listen.Address = addr
+		if err := ValidateClient(cfg); err == nil {
 			t.Errorf("accepted %s", addr)
 		}
-		c.AllowNonLoopbackListen = true
-		if err := validateLocalListen(c); err != nil {
-			t.Errorf("%s: %v", addr, err)
+		cfg.Listen.AllowNonLoopback = true
+		if err := ValidateClient(cfg); err != nil {
+			t.Errorf("%s with opt-in: %v", addr, err)
 		}
 	}
-	if validateLocalListen(LocalConfig{Listen: "0.0.0.0:0", AllowNonLoopbackListen: true}) == nil {
+	cfg := validClientConfig()
+	cfg.Listen.Address = "0.0.0.0:0"
+	cfg.Listen.AllowNonLoopback = true
+	if err := ValidateClient(cfg); err == nil {
 		t.Fatal("invalid port")
 	}
 }

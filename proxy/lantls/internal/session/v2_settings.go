@@ -36,9 +36,9 @@ func (v V2Settings) Validate() error {
 	return nil
 }
 
-func advertiseV2(p config.ProtocolConfig, pad config.PaddingConfig) *V2Settings {
-	return &V2Settings{StreamWindow: p.InitialStreamWindow, SessionWindow: p.InitialSessionWindow,
-		MaxFrameSize: p.MaxFrameSize, PaddingMode: pad.Mode}
+func advertiseV2(p config.FlowConfig, pad config.PaddingConfig) *V2Settings {
+	return &V2Settings{StreamWindow: p.StreamWindowBytes, SessionWindow: p.SessionWindowBytes,
+		MaxFrameSize: p.MaxFrameBytes, PaddingMode: pad.Mode}
 }
 
 type sessionOptions struct {
@@ -52,6 +52,13 @@ type sessionOptions struct {
 	sustained        *sustainedPadding
 	idleMin, idleMax time.Duration
 	chaffSize        int
+
+	// asyncPendingLimit is the accepting side's budget of
+	// two-phase (Accepted, not yet Connected) streams for
+	// sessions built from these options: the resolved
+	// session.open.max_pending_streams of the server
+	// configuration. Zero selects the mechanism default.
+	asyncPendingLimit int
 	// padOverhead is the configured sustained-padding overhead
 	// budget, retained even when sustained padding is not the
 	// mode this session was created with: the settings
@@ -61,18 +68,19 @@ type sessionOptions struct {
 	padOverhead int
 }
 
-func makeSessionOptions(p config.ProtocolConfig, pad config.PaddingConfig, relay int, local, peer *V2Settings) sessionOptions {
+func makeSessionOptions(p config.FlowConfig, pad config.PaddingConfig, relay int, pendingLimit int, local, peer *V2Settings) sessionOptions {
 	o := sessionOptions{
-		relayBuffer: relay, streamBuffer: p.MaxBufferPerStream, sessionBuffer: p.MaxBufferPerSession,
-		dataFrame: p.DataFrameSize, multiFrame: p.MultiStreamFrameSize, singleFrame: p.SingleStreamFrameSize,
+		relayBuffer: relay, streamBuffer: p.MaxStreamBufferBytes, sessionBuffer: p.MaxSessionBufferBytes,
+		dataFrame: p.DataFrameBytes, multiFrame: p.MultiStreamFrameBytes, singleFrame: p.SingleStreamFrameBytes,
 		// The idle/chaff parameters come from local configuration
 		// alone, so they are recorded regardless of the negotiated
 		// mode: the write loop's chaff timer and a later settings
 		// correction both rely on them.
-		idleMin:     time.Duration(pad.IdleMinSeconds) * time.Second,
-		idleMax:     time.Duration(pad.IdleMaxSeconds) * time.Second,
-		chaffSize:   pad.ChaffSize,
-		padOverhead: pad.MaxOverheadPercent,
+		idleMin:           time.Duration(pad.IdleMinSeconds) * time.Second,
+		idleMax:           time.Duration(pad.IdleMaxSeconds) * time.Second,
+		chaffSize:         pad.ChaffBytes,
+		padOverhead:       pad.MaxOverheadPercent,
+		asyncPendingLimit: pendingLimit,
 	}
 	if local != nil && peer != nil {
 		o.local, o.peer = local, peer

@@ -38,7 +38,7 @@ func (c *Client) authenticateTLS(conn transport.ClientConnection) error {
 
 	masterSecret := append([]byte(nil), c.masterSecret...)
 	privateKey := append(ed25519.PrivateKey(nil), c.privateKey...)
-	deviceID := int(c.cfg.Device.ID)
+	deviceID := int(c.cfg.Identity.Device.ID)
 
 	c.mu.Unlock()
 

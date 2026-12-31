@@ -38,7 +38,7 @@ func lantlsCurvePreferences() []tls.CurveID {
 }
 
 // NewServerTLSConfig creates a TLS 1.3 server configuration.
-func NewServerTLSConfig(cfg config.TLSConfig) (*tls.Config, error) {
+func NewServerTLSConfig(cfg config.ServerTLSConfig) (*tls.Config, error) {
 	if cfg.CertFile == "" || cfg.KeyFile == "" {
 		return nil, fmt.Errorf(
 			"%w: server certificate and private key are required",
@@ -90,7 +90,7 @@ func NewServerTLSConfig(cfg config.TLSConfig) (*tls.Config, error) {
 // NewClientTLSConfig creates a TLS 1.3 client configuration.
 //
 // Certificate verification is always enabled.
-func NewClientTLSConfig(cfg config.TLSConfig) (*tls.Config, error) {
+func NewClientTLSConfig(cfg config.ClientTLSConfig) (*tls.Config, error) {
 	if !cfg.Enabled {
 		return nil, ErrTLSRequired
 	}
@@ -112,6 +112,7 @@ func NewClientTLSConfig(cfg config.TLSConfig) (*tls.Config, error) {
 	rootCAs, err := loadRootCAs(cfg.RootCAFile)
 	if err != nil {
 		return nil, err
+
 	}
 
 	return &tls.Config{
@@ -203,6 +204,7 @@ func Exporter(conn *tls.Conn) ([]byte, error) {
 	}
 
 	if state.Version != tls.VersionTLS13 {
+
 		return nil, fmt.Errorf(
 			"unsupported TLS version: 0x%04x",
 			state.Version,

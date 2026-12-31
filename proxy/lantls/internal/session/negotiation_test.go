@@ -335,54 +335,60 @@ func newNegotiationFixtureWithUDP(t *testing.T, enabled bool) *negotiationFixtur
 	keyPath := writeTestFile(t, dir, "server.key",
 		pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: caKeyDER}))
 
-	protocolCfg := config.ProtocolConfig{
-		InitialStreamWindow:   262144,
-		InitialSessionWindow:  4194304,
-		DataFrameSize:         16384,
-		MultiStreamFrameSize:  8192,
-		SingleStreamFrameSize: 65536,
-		MinVersion:            1,
-		MaxFrameSize:          1048576,
-		MaxStreamsPerSession:  64,
-		MaxSessions:           128,
-		MaxBufferPerStream:    1048576,
-		MaxBufferPerSession:   16777216,
+	flowCfg := config.FlowConfig{
+		StreamWindowBytes:      262144,
+		SessionWindowBytes:     4194304,
+		DataFrameBytes:         16384,
+		MultiStreamFrameBytes:  8192,
+		SingleStreamFrameBytes: 65536,
+		MaxFrameBytes:          1048576,
+		MaxStreamBufferBytes:   1048576,
+		MaxSessionBufferBytes:  16777216,
+		RelayBufferBytes:       262144,
 	}
-	paddingCfg := config.PaddingConfig{Mode: "sustained", ChaffSize: 64, IdleMinSeconds: 8, IdleMaxSeconds: 20, MaxOverheadPercent: 25}
+	paddingCfg := config.PaddingConfig{Mode: "sustained", ChaffBytes: 64, IdleMinSeconds: 8, IdleMaxSeconds: 20, MaxOverheadPercent: 25}
 	networkCfg := config.NetworkConfig{DialTimeoutSeconds: 5, HandshakeTimeoutSeconds: 5, TCPKeepaliveSeconds: 60}
 
 	serverCfg := &config.ServerConfig{
-		UDP:              config.UDPConfig{Enabled: enabled, MaxDatagramSize: 65507, IdleTimeoutSeconds: 60, MaxAssociations: 64},
-		DeploymentID:     "test",
-		RelayBufferSize:  262144,
-		Padding:          paddingCfg,
-		MasterSecretFile: masterPath,
-		Devices: []config.DeviceConfig{
-			{ID: 1, Name: "pc", Enabled: true, PublicKeyFile: pubPath},
+		UDP: config.UDPConfig{Enabled: enabled, MaxDatagramBytes: 65507, IdleTimeoutSeconds: 60, MaxAssociations: 64},
+		Identity: config.ServerIdentity{
+			DeploymentID:     "test",
+			MasterSecretFile: masterPath,
+			Devices: []config.DeviceConfig{
+				{ID: 1, Name: "pc", Enabled: true, PublicKeyFile: pubPath},
+			},
 		},
-		Protocol: protocolCfg,
-		Session: config.SessionConfig{
-			IdleTimeoutSeconds:  300,
-			MaxLifetimeSeconds:  21600,
-			ReuseLimit:          512,
-			HeartbeatMinSeconds: 30,
-			HeartbeatMaxSeconds: 90,
+		Transport: config.ServerTransport{
+			Padding: paddingCfg,
+			Network: networkCfg,
+			TLS: config.ServerTLSConfig{
+				CertFile:   certPath,
+				KeyFile:    keyPath,
+				MinVersion: "1.3",
+				MaxVersion: "1.3",
+			},
 		},
-		Network: networkCfg,
-		TLS: config.TLSConfig{
-			CertFile:   certPath,
-			KeyFile:    keyPath,
-			MinVersion: "1.3",
-			MaxVersion: "1.3",
+		Flow: flowCfg,
+		Session: config.ServerSessionConfig{
+			IdleTimeoutSeconds:   300,
+			MaxLifetimeSeconds:   21600,
+			MaxConcurrentStreams: 64,
+			MaxSessions:          128,
+			MaxTotalStreams:      512,
+			MinProtocolVersion:   1,
+			Heartbeat: config.HeartbeatConfig{
+				MinIntervalSeconds: 30,
+				MaxIntervalSeconds: 90,
+			},
 		},
 	}
 
 	if enabled {
-		serverCfg.Protocol.MaxStreamsPerSession = 2
+		serverCfg.Session.MaxConcurrentStreams = 2
 		serverCfg.UDP.MaxAssociations = 1
-		serverCfg.EgressAllow = []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")}
+		serverCfg.Egress.Allow = []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")}
 	}
-	serverTLS, err := transport.NewServerTLSConfig(serverCfg.TLS)
+	serverTLS, err := transport.NewServerTLSConfig(serverCfg.Transport.TLS)
 	if err != nil {
 		t.Fatalf("server TLS: %v", err)
 	}
@@ -430,26 +436,29 @@ func newNegotiationFixtureWithUDP(t *testing.T, enabled bool) *negotiationFixtur
 	})
 
 	clientCfg := &config.ClientConfig{
-		DeploymentID:     "test",
-		RelayBufferSize:  262144,
-		Padding:          paddingCfg,
-		Protocol:         protocolCfg,
-		Server:           ln.Addr().String(),
-		MasterSecretFile: masterPath,
-		Network:          networkCfg,
-		TLS: config.TLSConfig{
-			Enabled:    true,
-			ServerName: "localhost",
-			RootCAFile: certPath,
-			MinVersion: "1.3",
-			MaxVersion: "1.3",
+		Identity: config.ClientIdentity{
+			DeploymentID:     "test",
+			MasterSecretFile: masterPath,
 		},
+		Transport: config.ClientTransport{
+			Padding: paddingCfg,
+			Network: networkCfg,
+			TLS: config.ClientTLSConfig{
+				Enabled:    true,
+				ServerName: "localhost",
+				RootCAFile: certPath,
+				MinVersion: "1.3",
+				MaxVersion: "1.3",
+			},
+		},
+		Flow:   flowCfg,
+		Server: config.ServerTargetConfig{Address: ln.Addr().String()},
 	}
-	clientCfg.Device.ID = 1
-	clientCfg.Device.PrivateKeyFile = privPath
-	clientCfg.SessionPool = config.SessionPoolConfig{MinSessions: 1, MaxSessions: 2, MaxStreamsPerSession: 64, Prewarm: true}
+	clientCfg.Identity.Device.ID = 1
+	clientCfg.Identity.Device.PrivateKeyFile = privPath
+	clientCfg.Session.Pool = config.PoolConfig{MinSessions: 1, MaxSessions: 2, MaxConcurrentStreams: 64, Prewarm: true}
 
-	clientTLS, err := transport.NewClientTLSConfig(clientCfg.TLS)
+	clientTLS, err := transport.NewClientTLSConfig(clientCfg.Transport.TLS)
 	if err != nil {
 		t.Fatalf("client TLS: %v", err)
 	}
@@ -641,7 +650,7 @@ func TestOptimisticShortSessionDoesNotMarkLegacy(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	maxFrame := fx.clientCfg.Protocol.MaxFrameSize
+	maxFrame := fx.clientCfg.Flow.MaxFrameBytes
 
 	// Repeat the bench pattern several times: dial optimistically
 	// and close the session immediately, before the correction

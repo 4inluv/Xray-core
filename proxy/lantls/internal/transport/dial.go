@@ -7,7 +7,16 @@ import (
 	"fmt"
 	"net"
 	"time"
+
+	"github.com/xtls/xray-core/proxy/lantls/internal/config"
 )
+
+// defaultKeepAlive is the TCP keepalive period applied by the
+// dial helpers when the caller does not specify one: the
+// configuration package's default for
+// transport.network.tcp_keepalive_seconds, which is where the
+// value is defined.
+const defaultKeepAlive = config.DefaultTCPKeepaliveSeconds * time.Second
 
 var (
 	ErrInvalidDialTimeout = errors.New("invalid dial timeout")
@@ -19,10 +28,27 @@ var (
 // The supplied TLS configuration is cloned before use to avoid
 // concurrent modification of shared configuration.
 func DialTLS(
+
 	ctx context.Context,
 	address string,
 	tlsConfig *tls.Config,
 	timeout time.Duration,
+) (*tls.Conn, error) {
+	return DialTLSWithKeepAlive(ctx, address, tlsConfig, timeout, defaultKeepAlive)
+}
+
+// DialTLSWithKeepAlive is DialTLS with the TCP keepalive
+// period of the underlying connection set explicitly (the
+// transport.network.tcp_keepalive_seconds configuration key,
+// plumbed through by the client dialer). A non-positive
+// keepAlive selects the default.
+func DialTLSWithKeepAlive(
+
+	ctx context.Context,
+	address string,
+	tlsConfig *tls.Config,
+	timeout time.Duration,
+	keepAlive time.Duration,
 ) (*tls.Conn, error) {
 	if ctx == nil {
 		return nil, errors.New("dial context cannot be nil")
@@ -51,9 +77,13 @@ func DialTLS(
 		return nil, errors.New("insecure TLS verification is forbidden")
 	}
 
+	if keepAlive <= 0 {
+		keepAlive = defaultKeepAlive
+	}
+
 	dialer := &net.Dialer{
 		Timeout:   timeout,
-		KeepAlive: 60 * time.Second,
+		KeepAlive: keepAlive,
 		Control:   dialControl,
 	}
 

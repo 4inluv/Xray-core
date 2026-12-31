@@ -453,7 +453,7 @@ func TestAsyncOpenSettingsWireForm(t *testing.T) {
 // for the limits, and no unconfirmed capabilities.
 func TestProvisionalServerSettingsShape(t *testing.T) {
 	cfg := &config.ClientConfig{}
-	cfg.Padding.Mode = "sustained"
+	cfg.Transport.Padding.Mode = "sustained"
 
 	got := provisionalServerSettings(cfg)
 

@@ -69,15 +69,15 @@ func TestV2LegacySettingsCompatibility(t *testing.T) {
 	}
 
 	cfg := config.ServerConfig{}
-	if err := cfg.ApplyV2Defaults(); err != nil {
+	if err := cfg.ApplyDefaults(); err != nil {
 		t.Fatal(err)
 	}
-	opts := makeSessionOptions(cfg.Protocol, cfg.Padding, cfg.RelayBufferSize, configured.V2, extended.V2)
+	opts := makeSessionOptions(cfg.Flow, cfg.Transport.Padding, cfg.Flow.RelayBufferBytes, 0, configured.V2, extended.V2)
 	if opts.sustained != nil || opts.local == nil || opts.peer == nil {
 		t.Fatal("mixed padding modes must use prefix but retain credit")
 	}
 	extended.V2.PaddingMode = "sustained"
-	opts = makeSessionOptions(cfg.Protocol, cfg.Padding, cfg.RelayBufferSize, configured.V2, extended.V2)
+	opts = makeSessionOptions(cfg.Flow, cfg.Transport.Padding, cfg.Flow.RelayBufferBytes, 0, configured.V2, extended.V2)
 	if opts.sustained == nil {
 		t.Fatal("mutual sustained mode not enabled")
 	}

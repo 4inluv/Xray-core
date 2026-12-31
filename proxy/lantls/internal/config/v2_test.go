@@ -10,37 +10,40 @@ package config
 
 import "testing"
 
-func TestV2ConfigDefaultsAndBounds(t *testing.T) {
+func TestConfigDefaultsAndBounds(t *testing.T) {
 	c := ClientConfig{}
-	if err := c.ApplyV2Defaults(); err != nil {
+	if err := c.ApplyDefaults(); err != nil {
 		t.Fatal(err)
 	}
-	if c.SessionPool.MaxSessions != 4 || c.RelayBufferSize != 256<<10 ||
-		c.Protocol.InitialStreamWindow != 8<<20 || c.Protocol.InitialSessionWindow != 64<<20 ||
-		c.Protocol.DataFrameSize != 32<<10 || c.Protocol.MultiStreamFrameSize != 32<<10 ||
-		c.Protocol.SingleStreamFrameSize != 64<<10 || c.Padding.Mode != "sustained" {
+	if c.Session.Pool.MaxSessions != 4 || c.Flow.RelayBufferBytes != 256<<10 ||
+		c.Flow.StreamWindowBytes != 8<<20 || c.Flow.SessionWindowBytes != 64<<20 ||
+		c.Flow.DataFrameBytes != 32<<10 || c.Flow.MultiStreamFrameBytes != 32<<10 ||
+		c.Flow.SingleStreamFrameBytes != 64<<10 || c.Transport.Padding.Mode != "sustained" {
 		t.Fatalf("bad defaults: %+v", c)
 	}
-	c.Protocol.MaxBufferPerStream = 128 << 10
-	if err := c.ApplyV2Defaults(); err == nil {
+	if c.Transport.Network.TCPKeepaliveSeconds != DefaultTCPKeepaliveSeconds {
+		t.Fatalf("keepalive default = %d, want %d", c.Transport.Network.TCPKeepaliveSeconds, DefaultTCPKeepaliveSeconds)
+	}
+	c.Flow.MaxStreamBufferBytes = 128 << 10
+	if err := c.ApplyDefaults(); err == nil {
 		t.Fatal("credit window exceeds buffer")
 	}
-	c.Protocol.InitialStreamWindow = 128 << 10
-	if err := c.ApplyV2Defaults(); err != nil {
+	c.Flow.StreamWindowBytes = 128 << 10
+	if err := c.ApplyDefaults(); err != nil {
 		t.Fatal(err)
 	}
-	c.DeploymentID = "illegal/id"
-	if err := c.ApplyV2Defaults(); err == nil {
+	c.Identity.DeploymentID = "illegal/id"
+	if err := c.ApplyDefaults(); err == nil {
 		t.Fatal("invalid deployment accepted")
 	}
 }
 
 func TestDefaultWindowsRespectExistingBufferCaps(t *testing.T) {
-	s := ServerConfig{Protocol: ProtocolConfig{MaxBufferPerStream: 64 << 10, MaxBufferPerSession: 512 << 10}}
-	if err := s.ApplyV2Defaults(); err != nil {
+	s := ServerConfig{Flow: FlowConfig{MaxStreamBufferBytes: 64 << 10, MaxSessionBufferBytes: 512 << 10}}
+	if err := s.ApplyDefaults(); err != nil {
 		t.Fatal(err)
 	}
-	if s.Protocol.InitialStreamWindow != 64<<10 || s.Protocol.InitialSessionWindow != 512<<10 {
+	if s.Flow.StreamWindowBytes != 64<<10 || s.Flow.SessionWindowBytes != 512<<10 {
 		t.Fatal("default windows not clamped")
 	}
 }

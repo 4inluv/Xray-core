@@ -95,7 +95,7 @@ func TestUDPCloseTLSNegotiation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fx := newNegotiationFixtureWithUDP(t, tc.enabled)
-			fx.clientCfg.SessionPool.MaxSessions = 1
+			fx.clientCfg.Session.Pool.MaxSessions = 1
 			c, err := NewClient(fx.clientCfg, fx.clientTLS)
 			if err != nil {
 				t.Fatal(err)
@@ -221,7 +221,7 @@ func TestUDPCloseWaitForFreshConfirmation(t *testing.T) {
 // The whole test must complete before one idle timeout can elapse.
 func TestUDPCloseTLSContinuousTCP(t *testing.T) {
 	fx := newNegotiationFixtureWithUDP(t, true)
-	fx.clientCfg.SessionPool.MaxSessions = 1
+	fx.clientCfg.Session.Pool.MaxSessions = 1
 	c, err := NewClient(fx.clientCfg, fx.clientTLS)
 	if err != nil {
 		t.Fatal(err)

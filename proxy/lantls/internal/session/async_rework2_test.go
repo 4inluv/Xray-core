@@ -563,7 +563,7 @@ func TestCachedUnconfirmedDeathForcesSyncProbe(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	maxFrame := fx.clientCfg.Protocol.MaxFrameSize
+	maxFrame := fx.clientCfg.Flow.MaxFrameBytes
 
 	client, err := NewClient(fx.clientCfg, fx.clientTLS)
 	if err != nil {
@@ -998,30 +998,35 @@ func TestZeroEarlyDataAtFrameLevel(t *testing.T) {
 }
 
 // TestServerCapabilityConfigSwitches pins the server-side
-// configuration gates (round 2): protocol.async_open /
-// protocol.optimistic_open default to enabled when absent,
-// can be closed independently, and negotiation honors them.
+// configuration gates (round 2, schema v1 form): the
+// session.open.mode enum defaults to optimistic when absent,
+// each mode yields exactly its capability pair, and
+// negotiation honors them. The old tri-state pair's
+// "optimistic without async" combination is unrepresentable
+// in the enum by construction.
 func TestServerCapabilityConfigSwitches(t *testing.T) {
-	if !(config.ProtocolConfig{}).AsyncOpenEnabled() {
-		t.Fatal("async_open must default to enabled when absent")
+	if !(config.OpenConfig{}).AsyncEnabled() {
+		t.Fatal("open mode must default to async-enabled when absent")
 	}
-	if !(config.ProtocolConfig{}).OptimisticOpenEnabled() {
-		t.Fatal("optimistic_open must default to enabled when absent")
+	if !(config.OpenConfig{}).OptimisticEnabled() {
+		t.Fatal("open mode must default to optimistic-enabled when absent")
 	}
-	off, on := false, true
-	if (config.ProtocolConfig{AsyncOpen: &off}).AsyncOpenEnabled() {
-		t.Fatal("explicit async_open=false must disable the capability")
+	if (config.OpenConfig{Mode: config.OpenModeSync}).AsyncEnabled() {
+		t.Fatal("mode sync must disable async open")
 	}
-	if !(config.ProtocolConfig{AsyncOpen: &off}).OptimisticOpenEnabled() {
-		t.Fatal("the switches are independent: optimistic_open stays at its own setting")
+	if (config.OpenConfig{Mode: config.OpenModeSync}).OptimisticEnabled() {
+		t.Fatal("mode sync must disable optimistic open")
 	}
-	if (config.ProtocolConfig{OptimisticOpen: &off}).OptimisticOpenEnabled() {
-		t.Fatal("explicit optimistic_open=false must disable the capability")
+	if !(config.OpenConfig{Mode: config.OpenModeAsync}).AsyncEnabled() {
+		t.Fatal("mode async must enable async open")
 	}
-	if !(config.ProtocolConfig{OptimisticOpen: &off}).AsyncOpenEnabled() {
-		t.Fatal("async_open must be unaffected by the optimistic switch")
+	if (config.OpenConfig{Mode: config.OpenModeAsync}).OptimisticEnabled() {
+		t.Fatal("mode async must leave optimistic open off")
 	}
-	_ = on
+	if !(config.OpenConfig{Mode: config.OpenModeOptimistic}).AsyncEnabled() ||
+		!(config.OpenConfig{Mode: config.OpenModeOptimistic}).OptimisticEnabled() {
+		t.Fatal("mode optimistic must enable both capabilities")
+	}
 
 	v2 := &V2Settings{StreamWindow: 1024, SessionWindow: 4096, MaxFrameSize: 16384, PaddingMode: "prefix"}
 	client := ClientSettings{ClientName: "lantls-client", MaxVersion: CurrentProtocolVersion, V2: v2}

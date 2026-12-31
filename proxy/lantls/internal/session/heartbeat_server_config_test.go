@@ -33,7 +33,7 @@ type heartbeatFixture struct {
 	serverAddr string
 }
 
-func newHeartbeatFixture(t *testing.T, serverSession config.SessionConfig) *heartbeatFixture {
+func newHeartbeatFixture(t *testing.T, serverSession config.ServerSessionConfig) *heartbeatFixture {
 	t.Helper()
 
 	dir := t.TempDir()
@@ -102,42 +102,43 @@ func newHeartbeatFixture(t *testing.T, serverSession config.SessionConfig) *hear
 	keyPath := writeTestFile(t, dir, "server.key",
 		pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: caKeyDER}))
 
-	protocolCfg := config.ProtocolConfig{
-		InitialStreamWindow:   262144,
-		InitialSessionWindow:  4194304,
-		DataFrameSize:         16384,
-		MultiStreamFrameSize:  8192,
-		SingleStreamFrameSize: 65536,
-		MinVersion:            1,
-		MaxFrameSize:          1048576,
-		MaxStreamsPerSession:  64,
-		MaxSessions:           128,
-		MaxBufferPerStream:    1048576,
-		MaxBufferPerSession:   16777216,
+	flowCfg := config.FlowConfig{
+		StreamWindowBytes:      262144,
+		SessionWindowBytes:     4194304,
+		DataFrameBytes:         16384,
+		MultiStreamFrameBytes:  8192,
+		SingleStreamFrameBytes: 65536,
+		MaxFrameBytes:          1048576,
+		MaxStreamBufferBytes:   1048576,
+		MaxSessionBufferBytes:  16777216,
+		RelayBufferBytes:       262144,
 	}
-	paddingCfg := config.PaddingConfig{Mode: "sustained", ChaffSize: 64, IdleMinSeconds: 8, IdleMaxSeconds: 20, MaxOverheadPercent: 25}
+	paddingCfg := config.PaddingConfig{Mode: "sustained", ChaffBytes: 64, IdleMinSeconds: 8, IdleMaxSeconds: 20, MaxOverheadPercent: 25}
 	networkCfg := config.NetworkConfig{DialTimeoutSeconds: 5, HandshakeTimeoutSeconds: 5, TCPKeepaliveSeconds: 60}
 
 	serverCfg := &config.ServerConfig{
-		DeploymentID:     "test",
-		RelayBufferSize:  262144,
-		Padding:          paddingCfg,
-		MasterSecretFile: masterPath,
-		Devices: []config.DeviceConfig{
-			{ID: 1, Name: "pc", Enabled: true, PublicKeyFile: pubPath},
+		Identity: config.ServerIdentity{
+			DeploymentID:     "test",
+			MasterSecretFile: masterPath,
+			Devices: []config.DeviceConfig{
+				{ID: 1, Name: "pc", Enabled: true, PublicKeyFile: pubPath},
+			},
 		},
-		Protocol: protocolCfg,
-		Session:  serverSession,
-		Network:  networkCfg,
-		TLS: config.TLSConfig{
-			CertFile:   certPath,
-			KeyFile:    keyPath,
-			MinVersion: "1.3",
-			MaxVersion: "1.3",
+		Transport: config.ServerTransport{
+			Padding: paddingCfg,
+			Network: networkCfg,
+			TLS: config.ServerTLSConfig{
+				CertFile:   certPath,
+				KeyFile:    keyPath,
+				MinVersion: "1.3",
+				MaxVersion: "1.3",
+			},
 		},
+		Flow:    flowCfg,
+		Session: serverSession,
 	}
 
-	serverTLS, err := transport.NewServerTLSConfig(serverCfg.TLS)
+	serverTLS, err := transport.NewServerTLSConfig(serverCfg.Transport.TLS)
 	if err != nil {
 		t.Fatalf("server TLS: %v", err)
 	}
@@ -174,34 +175,53 @@ func newHeartbeatFixture(t *testing.T, serverSession config.SessionConfig) *hear
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	go func() { _ = srv.Serve(ctx, ln) }()
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		_ = srv.Serve(ctx, ln)
+	}()
 
 	t.Cleanup(func() {
 		cancel()
+		// Server.Close's contract requires Serve to have
+		// stopped first: it clears the master secret that a
+		// still-authenticating connection goroutine reads.
+		// Serve returns only after ServeTLS has waited for
+		// every connection worker, so wait for that drain
+		// before closing. (Closing immediately raced a late
+		// authentication goroutine under -race.)
+		select {
+		case <-serveDone:
+		case <-time.After(15 * time.Second):
+			t.Errorf("server Serve did not stop within 15s of cancel")
+		}
 		_ = srv.Close()
 	})
 
 	clientCfg := &config.ClientConfig{
-		DeploymentID:     "test",
-		RelayBufferSize:  262144,
-		Padding:          paddingCfg,
-		Protocol:         protocolCfg,
-		Server:           ln.Addr().String(),
-		MasterSecretFile: masterPath,
-		Network:          networkCfg,
-		TLS: config.TLSConfig{
-			Enabled:    true,
-			ServerName: "localhost",
-			RootCAFile: certPath,
-			MinVersion: "1.3",
-			MaxVersion: "1.3",
+		Identity: config.ClientIdentity{
+			DeploymentID:     "test",
+			MasterSecretFile: masterPath,
 		},
+		Transport: config.ClientTransport{
+			Padding: paddingCfg,
+			Network: networkCfg,
+			TLS: config.ClientTLSConfig{
+				Enabled:    true,
+				ServerName: "localhost",
+				RootCAFile: certPath,
+				MinVersion: "1.3",
+				MaxVersion: "1.3",
+			},
+		},
+		Flow:   flowCfg,
+		Server: config.ServerTargetConfig{Address: ln.Addr().String()},
 	}
-	clientCfg.Device.ID = 1
-	clientCfg.Device.PrivateKeyFile = privPath
-	clientCfg.SessionPool = config.SessionPoolConfig{MinSessions: 1, MaxSessions: 2, MaxStreamsPerSession: 64, Prewarm: true}
+	clientCfg.Identity.Device.ID = 1
+	clientCfg.Identity.Device.PrivateKeyFile = privPath
+	clientCfg.Session.Pool = config.PoolConfig{MinSessions: 1, MaxSessions: 2, MaxConcurrentStreams: 64, Prewarm: true}
 
-	clientTLS, err := transport.NewClientTLSConfig(clientCfg.TLS)
+	clientTLS, err := transport.NewClientTLSConfig(clientCfg.Transport.TLS)
 	if err != nil {
 		t.Fatalf("client TLS: %v", err)
 	}
@@ -228,13 +248,15 @@ func newHeartbeatFixture(t *testing.T, serverSession config.SessionConfig) *hear
 // 30-90s cadence and the sent count is attributable to the
 // server controller alone.
 func TestServerHeartbeatConfigDrivesController(t *testing.T) {
-	fx := newHeartbeatFixture(t, config.SessionConfig{
-		IdleTimeoutSeconds:  300,
-		MaxLifetimeSeconds:  21600,
-		ReuseLimit:          512,
-		HeartbeatMinSeconds: 1,
-		HeartbeatMaxSeconds: 1,
-		HeartbeatMissLimit:  2,
+	fx := newHeartbeatFixture(t, config.ServerSessionConfig{
+		IdleTimeoutSeconds: 300,
+		MaxLifetimeSeconds: 21600,
+		MaxTotalStreams:    512,
+		Heartbeat: config.HeartbeatConfig{
+			MinIntervalSeconds: 1,
+			MaxIntervalSeconds: 1,
+			MaxMisses:          2,
+		},
 	})
 
 	client, err := NewClient(fx.clientCfg, fx.clientTLS)

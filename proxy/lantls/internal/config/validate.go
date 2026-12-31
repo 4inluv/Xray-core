@@ -11,42 +11,40 @@ package config
 import (
 	"fmt"
 	"net"
+	"regexp"
 	"strconv"
 	"strings"
 )
 
+// Validation bounds. The negotiation-derived bounds mirror
+// the session layer's limits (session.MaxNegotiatedStreams,
+// session.MaxIdleTimeoutSeconds, session.MaxReuseLimit — the
+// config package cannot import the session package, which
+// imports it): a configuration above them could never
+// complete a single negotiation, so they are enforced here,
+// at configuration time, with the source of the constraint
+// named in the diagnostic.
 const (
-	// The device ID bounds are defined once in config.go
-	// (MinDeviceID/MaxDeviceID) and aliased here for the
-	// validators' local use.
-	minDeviceID = MinDeviceID
-	maxDeviceID = MaxDeviceID
-
 	maxAllowedFrameSize = 16 << 20
 	maxAllowedSessions  = 4096
-	maxAllowedStreams   = 65536
 	maxAllowedBuffer    = 256 << 20
 
-	// maxNegotiatedStreams mirrors session.MaxNegotiatedStreams:
-	// the negotiation layer (ServerSettings.Validate) rejects a
-	// larger per-session stream limit, so a configuration above
-	// it could never complete a single negotiation. The bound
-	// is enforced here, at configuration time, instead of
-	// surfacing as a runtime negotiation failure.
-	maxNegotiatedStreams = 4096
-
-	// maxNegotiatedIdleTimeoutSeconds mirrors
-	// session.MaxIdleTimeoutSeconds: the negotiation layer
-	// rejects a larger advertised idle timeout.
+	maxNegotiatedStreams            = 4096
 	maxNegotiatedIdleTimeoutSeconds = 86400
+	maxReuseLimit                   = 1000000
 
 	minSessionLifetime = 60
 	maxSessionLifetime = 86400
 
-	maxHeartbeatInterval = 3600
-
+	maxHeartbeatInterval  = 3600
 	maxHeartbeatMissLimit = 100
+
+	maxNetworkTimeoutSeconds = 86400
+	maxPoolSessions          = 64
+	maxPoolStreams           = 65536
 )
+
+var deploymentIDPattern = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
 
 func validateAddress(name, address string) error {
 	if strings.TrimSpace(address) == "" {
@@ -70,305 +68,509 @@ func validateAddress(name, address string) error {
 	return nil
 }
 
-func validateFilePath(name, path string) error {
-	if strings.TrimSpace(path) == "" {
-		return fmt.Errorf("%s cannot be empty", name)
-	}
+// ---------------------------------------------------------------------------
+// Section validators. Each appends every problem it finds to
+// the collector; none returns early, so one pass reports all
+// independent errors.
+// ---------------------------------------------------------------------------
 
-	return nil
+func checkDeploymentID(c *collector, id string) {
+	if id != "" && !deploymentIDPattern.MatchString(id) {
+		c.add("identity.deployment_id.format", "identity.deployment_id", "",
+			"deployment_id must contain 1-64 letters, digits, underscores or hyphens",
+			"remove the deployment_id or rewrite it using only [a-zA-Z0-9_-]")
+	}
 }
 
-func validateTLSVersion(name, version string) error {
-	switch version {
-	case "1.3":
-		return nil
+func checkAddress(c *collector, id, path, address string) {
+	if err := validateAddress(path, address); err != nil {
+		c.add(id, path, address,
+			"must be a valid host:port address with a port in 1-65535",
+			"write the address as host:port, e.g. 127.0.0.1:443")
+	}
+}
+
+func checkRequiredPath(c *collector, id, path, value string) {
+	if strings.TrimSpace(value) == "" {
+		c.add(id, path, "",
+			"a file path is required",
+			"set "+path+" to the file to load")
+	}
+}
+
+func checkTLSVersion(c *collector, path, version string) {
+	if version != "1.3" {
+		c.add("transport.tls.version", path, version,
+			"only TLS 1.3 is supported",
+			"set "+path+" to \"1.3\" (or omit it: \"1.3\" is the default)")
+	}
+}
+
+func checkFlow(c *collector, f FlowConfig) {
+	if f.MaxFrameBytes < 1024 || f.MaxFrameBytes > maxAllowedFrameSize {
+		c.add("flow.max_frame_bytes.range", "flow.max_frame_bytes", humanBytes(f.MaxFrameBytes),
+			fmt.Sprintf("must be between %s and %s", humanBytes(1024), humanBytes(maxAllowedFrameSize)),
+			"set flow.max_frame_bytes within the range (1048576 is the default)")
+	}
+	if f.MaxStreamBufferBytes < 1024 || f.MaxStreamBufferBytes > maxAllowedBuffer {
+		c.add("flow.max_stream_buffer_bytes.range", "flow.max_stream_buffer_bytes", humanBytes(f.MaxStreamBufferBytes),
+			fmt.Sprintf("must be between %s and %s", humanBytes(1024), humanBytes(maxAllowedBuffer)),
+			"set flow.max_stream_buffer_bytes within the range")
+	}
+	if f.MaxSessionBufferBytes < 1024 || f.MaxSessionBufferBytes > maxAllowedBuffer {
+		c.add("flow.max_session_buffer_bytes.range", "flow.max_session_buffer_bytes", humanBytes(f.MaxSessionBufferBytes),
+			fmt.Sprintf("must be between %s and %s", humanBytes(1024), humanBytes(maxAllowedBuffer)),
+			"set flow.max_session_buffer_bytes within the range")
+	}
+	if f.MaxSessionBufferBytes < f.MaxStreamBufferBytes {
+		c.add("flow.buffer_order", "flow.max_session_buffer_bytes", humanBytes(f.MaxSessionBufferBytes),
+			fmt.Sprintf("must be at least flow.max_stream_buffer_bytes (%s): the session buffer holds the per-stream buffers", humanBytes(f.MaxStreamBufferBytes)),
+			"raise flow.max_session_buffer_bytes or lower flow.max_stream_buffer_bytes")
+	}
+	if f.RelayBufferBytes < 1024 || f.RelayBufferBytes > 1<<20 {
+		c.add("flow.relay_buffer_bytes.range", "flow.relay_buffer_bytes", humanBytes(f.RelayBufferBytes),
+			fmt.Sprintf("must be between %s and %s", humanBytes(1024), humanBytes(1<<20)),
+			"set flow.relay_buffer_bytes within the range (262144 is the default)")
+	}
+
+	// Window chain: 1024 <= stream_window <= session_window,
+	// stream_window <= stream_buffer, session_window <=
+	// session_buffer, stream_buffer <= session_buffer, and
+	// every value <= 256MiB (the single-key ranges above
+	// already bound the buffers; the windows are bounded here
+	// through the chain).
+	if f.StreamWindowBytes < 1024 ||
+		f.StreamWindowBytes > f.SessionWindowBytes ||
+		f.StreamWindowBytes > f.MaxStreamBufferBytes ||
+		f.SessionWindowBytes > f.MaxSessionBufferBytes ||
+		f.MaxStreamBufferBytes > f.MaxSessionBufferBytes {
+		c.add("flow.window_chain", "flow.stream_window_bytes", humanBytes(f.StreamWindowBytes),
+			fmt.Sprintf("windows must satisfy 1024 <= stream_window (%s) <= session_window (%s) <= session_buffer (%s), with stream_window <= stream_buffer (%s)",
+				humanBytes(f.StreamWindowBytes), humanBytes(f.SessionWindowBytes), humanBytes(f.MaxSessionBufferBytes), humanBytes(f.MaxStreamBufferBytes)),
+			"lower the earlier window or raise the later buffer/window so the chain holds")
+	}
+
+	// Frame chain: 1024 <= multi <= data <= single <=
+	// min(max_frame, 64KiB).
+	frameCeiling := min(f.MaxFrameBytes, 64<<10)
+	if f.MultiStreamFrameBytes < 1024 ||
+		f.DataFrameBytes < f.MultiStreamFrameBytes ||
+		f.SingleStreamFrameBytes < f.DataFrameBytes ||
+		f.SingleStreamFrameBytes > frameCeiling {
+		c.add("flow.frame_chain", "flow.multi_stream_frame_bytes", humanBytes(f.MultiStreamFrameBytes),
+			fmt.Sprintf("frame sizes must satisfy 1024 <= multi_stream (%s) <= data (%s) <= single_stream (%s) <= min(max_frame_bytes, 64KiB) (%s)",
+				humanBytes(f.MultiStreamFrameBytes), humanBytes(f.DataFrameBytes), humanBytes(f.SingleStreamFrameBytes), humanBytes(frameCeiling)),
+			"order the frame sizes multi <= data <= single and keep single within the ceiling")
+	}
+}
+
+func checkPadding(c *collector, pad PaddingConfig, maxFrameBytes int) {
+	if pad.Mode != "prefix" && pad.Mode != "sustained" {
+		c.add("transport.padding.mode.invalid", "transport.padding.mode", pad.Mode,
+			"must be \"prefix\" or \"sustained\"",
+			"set transport.padding.mode to \"sustained\" (the default) or \"prefix\"")
+	}
+	if pad.IdleMinSeconds < 1 || pad.IdleMaxSeconds < pad.IdleMinSeconds || pad.IdleMaxSeconds > 3600 {
+		c.add("transport.padding.idle_range", "transport.padding.idle_min_seconds", humanSeconds(pad.IdleMinSeconds),
+			fmt.Sprintf("must satisfy 1 <= idle_min_seconds (%s) <= idle_max_seconds (%s) <= 3600s",
+				humanSeconds(pad.IdleMinSeconds), humanSeconds(pad.IdleMaxSeconds)),
+			"raise idle_max_seconds to at least idle_min_seconds, within 3600s")
+	}
+	chaffCeiling := min(1024, maxFrameBytes)
+	if pad.ChaffBytes < 8 || pad.ChaffBytes > chaffCeiling {
+		c.add("transport.padding.chaff_bytes.range", "transport.padding.chaff_bytes", humanBytes(pad.ChaffBytes),
+			fmt.Sprintf("must be between %s and %s (the ceiling is min(1024, flow.max_frame_bytes))",
+				humanBytes(8), humanBytes(chaffCeiling)),
+			"set transport.padding.chaff_bytes within the range (64 is the default)")
+	}
+	if pad.MaxOverheadPercent < 1 || pad.MaxOverheadPercent > 100 {
+		c.add("transport.padding.max_overhead_percent.range", "transport.padding.max_overhead_percent", humanInt(pad.MaxOverheadPercent),
+			"must be between 1 and 100",
+			"set transport.padding.max_overhead_percent within the range (25 is the default)")
+	}
+}
+
+func checkNetwork(c *collector, n NetworkConfig) {
+	if n.DialTimeoutSeconds < 0 || n.DialTimeoutSeconds > maxNetworkTimeoutSeconds {
+		c.add("transport.network.dial_timeout_seconds.range", "transport.network.dial_timeout_seconds", humanSeconds(n.DialTimeoutSeconds),
+			fmt.Sprintf("must be between 0s and %ds", maxNetworkTimeoutSeconds),
+			"set transport.network.dial_timeout_seconds within the range")
+	}
+	if n.HandshakeTimeoutSeconds < 0 || n.HandshakeTimeoutSeconds > maxNetworkTimeoutSeconds {
+		c.add("transport.network.handshake_timeout_seconds.range", "transport.network.handshake_timeout_seconds", humanSeconds(n.HandshakeTimeoutSeconds),
+			fmt.Sprintf("must be between 0s and %ds", maxNetworkTimeoutSeconds),
+			"set transport.network.handshake_timeout_seconds within the range")
+	}
+	if n.TCPKeepaliveSeconds < 0 || n.TCPKeepaliveSeconds > maxNetworkTimeoutSeconds {
+		c.add("transport.network.tcp_keepalive_seconds.range", "transport.network.tcp_keepalive_seconds", humanSeconds(n.TCPKeepaliveSeconds),
+			fmt.Sprintf("must be between 0s and %ds", maxNetworkTimeoutSeconds),
+			"set transport.network.tcp_keepalive_seconds within the range (60 is the default)")
+	}
+}
+
+// checkNetworkRequired adds the file-level requirement that
+// the two timeouts be positive: a loaded configuration with a
+// zero timeout would silently fall back at runtime, which the
+// file schema does not allow to pass unnoticed. (Programmatic
+// construction keeps the runtime fallback instead.)
+func checkNetworkRequired(c *collector, n NetworkConfig) {
+	if n.DialTimeoutSeconds == 0 {
+		c.add("transport.network.dial_timeout_seconds.positive", "transport.network.dial_timeout_seconds", humanSeconds(0),
+			"must be positive in a configuration file",
+			"set transport.network.dial_timeout_seconds to the dial budget, e.g. 10")
+	}
+	if n.HandshakeTimeoutSeconds == 0 {
+		c.add("transport.network.handshake_timeout_seconds.positive", "transport.network.handshake_timeout_seconds", humanSeconds(0),
+			"must be positive in a configuration file",
+			"set transport.network.handshake_timeout_seconds to the handshake budget, e.g. 10")
+	}
+}
+
+func checkHeartbeat(c *collector, hb HeartbeatConfig) {
+	if hb.MinIntervalSeconds < 1 || hb.MinIntervalSeconds > maxHeartbeatInterval {
+		c.add("session.heartbeat.min_interval_seconds.range", "session.heartbeat.min_interval_seconds", humanSeconds(hb.MinIntervalSeconds),
+			fmt.Sprintf("must be between 1s and %ds", maxHeartbeatInterval),
+			"set session.heartbeat.min_interval_seconds within the range (30 is the default)")
+	}
+	if hb.MaxIntervalSeconds < 1 || hb.MaxIntervalSeconds > maxHeartbeatInterval {
+		c.add("session.heartbeat.max_interval_seconds.range", "session.heartbeat.max_interval_seconds", humanSeconds(hb.MaxIntervalSeconds),
+			fmt.Sprintf("must be between 1s and %ds", maxHeartbeatInterval),
+			"set session.heartbeat.max_interval_seconds within the range (90 is the default)")
+	}
+	if hb.MaxIntervalSeconds < hb.MinIntervalSeconds {
+		c.add("session.heartbeat.interval_order", "session.heartbeat.max_interval_seconds", humanSeconds(hb.MaxIntervalSeconds),
+			fmt.Sprintf("must be at least session.heartbeat.min_interval_seconds (%s)", humanSeconds(hb.MinIntervalSeconds)),
+			"raise max_interval_seconds or lower min_interval_seconds")
+	}
+	if hb.MaxMisses < 0 || hb.MaxMisses > maxHeartbeatMissLimit {
+		c.add("session.heartbeat.max_misses.range", "session.heartbeat.max_misses", humanInt(hb.MaxMisses),
+			fmt.Sprintf("must be between 0 and %d (0 selects the default of %d)", maxHeartbeatMissLimit, DefaultHeartbeatMaxMisses),
+			"set session.heartbeat.max_misses within the range")
+	}
+}
+
+func checkOpen(c *collector, open OpenConfig, maxConcurrentStreams int) {
+	switch open.EffectiveMode() {
+	case OpenModeSync, OpenModeAsync, OpenModeOptimistic:
 	default:
-		return fmt.Errorf(
-			"%s must be TLS 1.3, got %q",
-			name,
-			version,
-		)
+		c.add("session.open.mode.invalid", "session.open.mode", open.Mode,
+			"must be \"sync\", \"async\" or \"optimistic\"",
+			"set session.open.mode to one of the three modes (\"optimistic\" is the default)")
+		return
+	}
+
+	if open.MaxPendingStreams == nil {
+		return
+	}
+
+	v := *open.MaxPendingStreams
+	if open.EffectiveMode() == OpenModeSync {
+		c.add("session.open.max_pending_streams.sync_mode", "session.open.max_pending_streams", humanInt(v),
+			"must not be configured under mode \"sync\": two-phase opening is off, so the budget would never be used",
+			"remove session.open.max_pending_streams, or switch session.open.mode to \"async\"/\"optimistic\"")
+		return
+	}
+	if v < 1 || v > maxConcurrentStreams {
+		c.add("session.open.max_pending_streams.range", "session.open.max_pending_streams", humanInt(v),
+			fmt.Sprintf("must satisfy 1 <= max_pending_streams <= session.max_concurrent_streams (%d)", maxConcurrentStreams),
+			"set session.open.max_pending_streams within the range, or omit it for the default min(32, max_concurrent_streams)")
 	}
 }
 
-func validateTLSCommon(cfg TLSConfig) error {
-	if err := validateTLSVersion(
-		"tls.min_version",
+// ---------------------------------------------------------------------------
+// Full validation (file loads and the exported Validate*
+// entry points)
+// ---------------------------------------------------------------------------
 
-		cfg.MinVersion,
-	); err != nil {
-		return err
+func validateServer(cfg *ServerConfig, present map[string]bool) error {
+	c := &collector{present: present}
+
+	checkDeploymentID(c, cfg.Identity.DeploymentID)
+	checkRequiredPath(c, "identity.master_secret_file.required", "identity.master_secret_file", cfg.Identity.MasterSecretFile)
+
+	if len(cfg.Identity.Devices) == 0 {
+		c.add("identity.devices.required", "identity.devices", "",
+			"at least one device must be configured",
+			"add at least one entry to identity.devices")
+	}
+	if len(cfg.Identity.Devices) > MaxDeviceID+1 {
+		c.add("identity.devices.too_many", "identity.devices", humanInt(len(cfg.Identity.Devices)),
+			fmt.Sprintf("at most %d devices can be configured (device IDs span %d-%d)", MaxDeviceID+1, MinDeviceID, MaxDeviceID),
+			"remove devices so the table fits the ID range")
+	}
+	seen := make(map[int]struct{}, len(cfg.Identity.Devices))
+	for i, device := range cfg.Identity.Devices {
+		base := fmt.Sprintf("identity.devices[%d]", i)
+		if device.ID < MinDeviceID || device.ID > MaxDeviceID {
+			c.add("identity.devices.id_range", base+".id", humanInt(device.ID),
+				fmt.Sprintf("device ID must be between %d and %d", MinDeviceID, MaxDeviceID),
+				"assign the device an ID in the range")
+		}
+		if _, exists := seen[device.ID]; exists {
+			c.add("identity.devices.id_duplicate", base+".id", humanInt(device.ID),
+				"device IDs must be unique",
+				"give each device a distinct ID")
+		}
+		seen[device.ID] = struct{}{}
+		if strings.TrimSpace(device.Name) == "" {
+			c.add("identity.devices.name_required", base+".name", "",
+				"device name cannot be empty (it is the operator-facing label for this device)",
+				"set a name for the device")
+		}
+		if device.Enabled {
+			checkRequiredPath(c, "identity.devices.public_key_file.required", base+".public_key_file", device.PublicKeyFile)
+		}
 	}
 
-	if err := validateTLSVersion(
-		"tls.max_version",
-		cfg.MaxVersion,
-	); err != nil {
-		return err
+	checkAddress(c, "listen.address.invalid", "listen.address", cfg.Listen.Address)
+	if cfg.Listen.Fallback.Enabled {
+		checkAddress(c, "listen.fallback.address.invalid", "listen.fallback.address", cfg.Listen.Fallback.Address)
 	}
 
-	if cfg.InsecureSkipVerify {
-		return fmt.Errorf(
-			"tls.insecure_skip_verify must be false",
-		)
+	tlsCfg := cfg.Transport.TLS
+	checkRequiredPath(c, "transport.tls.cert_file.required", "transport.tls.cert_file", tlsCfg.CertFile)
+	checkRequiredPath(c, "transport.tls.key_file.required", "transport.tls.key_file", tlsCfg.KeyFile)
+	checkTLSVersion(c, "transport.tls.min_version", tlsCfg.MinVersion)
+	checkTLSVersion(c, "transport.tls.max_version", tlsCfg.MaxVersion)
+
+	s := cfg.Session
+	if s.IdleTimeoutSeconds < 1 || s.IdleTimeoutSeconds > maxNegotiatedIdleTimeoutSeconds {
+		c.add("session.idle_timeout_seconds.range", "session.idle_timeout_seconds", humanSeconds(s.IdleTimeoutSeconds),
+			fmt.Sprintf("must be between 1s and %ds (the upper bound is the negotiation layer's limit)", maxNegotiatedIdleTimeoutSeconds),
+			"set session.idle_timeout_seconds within the range (300 is the default)")
+	}
+	if s.MaxLifetimeSeconds < minSessionLifetime || s.MaxLifetimeSeconds > maxSessionLifetime {
+		c.add("session.max_lifetime_seconds.range", "session.max_lifetime_seconds", humanSeconds(s.MaxLifetimeSeconds),
+			fmt.Sprintf("must be between %ds and %ds", minSessionLifetime, maxSessionLifetime),
+			"set session.max_lifetime_seconds within the range")
+	}
+	if s.MaxSessions < 1 || s.MaxSessions > maxAllowedSessions {
+		c.add("session.max_sessions.range", "session.max_sessions", humanInt(s.MaxSessions),
+			fmt.Sprintf("must be between 1 and %d", maxAllowedSessions),
+			"set session.max_sessions within the range (128 is the default)")
+	}
+	if s.MaxConcurrentStreams < 1 || s.MaxConcurrentStreams > maxNegotiatedStreams {
+		c.add("session.max_concurrent_streams.range", "session.max_concurrent_streams", humanInt(s.MaxConcurrentStreams),
+			fmt.Sprintf("must be between 1 and %d (the upper bound is the negotiation layer's limit)", maxNegotiatedStreams),
+			"set session.max_concurrent_streams within the range (64 is the default)")
+	}
+	if s.MaxTotalStreams < 1 || s.MaxTotalStreams > maxReuseLimit {
+		c.add("session.max_total_streams.range", "session.max_total_streams", humanInt(s.MaxTotalStreams),
+			fmt.Sprintf("must be between 1 and %d (the upper bound is the negotiation layer's limit)", maxReuseLimit),
+			"set session.max_total_streams within the range (2048 is the default)")
+	}
+	if s.MaxTotalStreams < s.MaxConcurrentStreams {
+		c.add("session.streams_order", "session.max_total_streams", humanInt(s.MaxTotalStreams),
+			fmt.Sprintf("must be at least session.max_concurrent_streams (%d): negotiation requires the cumulative limit to cover the concurrency limit", s.MaxConcurrentStreams),
+			"raise session.max_total_streams or lower session.max_concurrent_streams")
+	}
+	if s.MinProtocolVersion < 1 || s.MinProtocolVersion > 2 {
+		c.add("session.min_protocol_version.range", "session.min_protocol_version", humanInt(s.MinProtocolVersion),
+			"must be 1 or 2 (the supported protocol version range)",
+			"set session.min_protocol_version to 1 (the default) or 2")
+	}
+	checkHeartbeat(c, s.Heartbeat)
+	checkOpen(c, s.Open, s.MaxConcurrentStreams)
+
+	checkNetwork(c, cfg.Transport.Network)
+	checkNetworkRequired(c, cfg.Transport.Network)
+	checkFlow(c, cfg.Flow)
+	checkPadding(c, cfg.Transport.Padding, cfg.Flow.MaxFrameBytes)
+
+	u := cfg.UDP
+	checkUDPRanges(c, u)
+	if u.Enabled {
+		// Enabled UDP with zero fields was default-filled
+		// before validation, so the ranges above already ran
+		// against the effective values.
 	}
 
-	switch cfg.Fingerprint {
+	for i, prefix := range cfg.Egress.Allow {
+		if !prefix.IsValid() || prefix.Addr().Is4In6() || prefix != prefix.Masked() {
+			c.add("egress.allow.canonical", fmt.Sprintf("egress.allow[%d]", i), prefix.String(),
+				"must be a canonical IPv4 or IPv6 CIDR (the masked network address)",
+				"write the prefix in masked form, e.g. 203.0.113.0/24")
+		}
+	}
+
+	if cfg.Observability.SummaryIntervalSeconds < 0 || cfg.Observability.SummaryIntervalSeconds > 86400 {
+		c.add("observability.summary_interval_seconds.range", "observability.summary_interval_seconds", humanSeconds(cfg.Observability.SummaryIntervalSeconds),
+			"must be between 0s (disabled) and 86400s",
+			"set observability.summary_interval_seconds within the range (0 disables the summary)")
+	}
+
+	return c.result("server")
+}
+
+// checkUDPRanges validates the UDP group's fields whenever
+// they carry values. A disabled group with explicitly written
+// out-of-range values is still an error — being disabled must
+// not hide a broken value from the operator — while absent
+// (zero) fields of a disabled group are simply unset.
+func checkUDPRanges(c *collector, u UDPConfig) {
+	if u.Enabled || u.MaxDatagramBytes != 0 {
+		if u.MaxDatagramBytes < 512 || u.MaxDatagramBytes > 65507 {
+			c.add("udp.max_datagram_bytes.range", "udp.max_datagram_bytes", humanBytes(u.MaxDatagramBytes),
+				fmt.Sprintf("must be between %s and %s", humanBytes(512), humanBytes(65507)),
+				"set udp.max_datagram_bytes within the range (65507 is the default when UDP is enabled)")
+		}
+	}
+	if u.Enabled || u.IdleTimeoutSeconds != 0 {
+		if u.IdleTimeoutSeconds < 1 || u.IdleTimeoutSeconds > 86400 {
+			c.add("udp.idle_timeout_seconds.range", "udp.idle_timeout_seconds", humanSeconds(u.IdleTimeoutSeconds),
+				"must be between 1s and 86400s",
+				"set udp.idle_timeout_seconds within the range (60 is the default when UDP is enabled)")
+		}
+	}
+	if u.Enabled || u.MaxAssociations != 0 {
+		if u.MaxAssociations < 1 || u.MaxAssociations > 65536 {
+			c.add("udp.max_associations.range", "udp.max_associations", humanInt(u.MaxAssociations),
+				"must be between 1 and 65536",
+				"set udp.max_associations within the range (256 is the default when UDP is enabled)")
+		}
+	}
+}
+
+func validateClient(cfg *ClientConfig, present map[string]bool) error {
+	c := &collector{present: present}
+
+	checkDeploymentID(c, cfg.Identity.DeploymentID)
+	checkRequiredPath(c, "identity.master_secret_file.required", "identity.master_secret_file", cfg.Identity.MasterSecretFile)
+
+	if cfg.Identity.Device.ID < MinDeviceID || cfg.Identity.Device.ID > MaxDeviceID {
+		c.add("identity.device.id_range", "identity.device.id", humanInt(cfg.Identity.Device.ID),
+			fmt.Sprintf("device ID must be between %d and %d", MinDeviceID, MaxDeviceID),
+			"assign the device an ID in the range")
+	}
+	checkRequiredPath(c, "identity.device.private_key_file.required", "identity.device.private_key_file", cfg.Identity.Device.PrivateKeyFile)
+
+	checkAddress(c, "server.address.invalid", "server.address", cfg.Server.Address)
+
+	tlsCfg := cfg.Transport.TLS
+	if !tlsCfg.Enabled {
+		c.add("transport.tls.enabled.required", "transport.tls.enabled", "false",
+			"TLS must be enabled on a client; there is no plaintext mode",
+			"set transport.tls.enabled to true (or remove the key)")
+	}
+	if strings.TrimSpace(tlsCfg.ServerName) == "" {
+		c.add("transport.tls.server_name.required", "transport.tls.server_name", "",
+			"server_name cannot be empty: it is the name the server certificate is verified against",
+			"set transport.tls.server_name to the server's certificate name")
+	} else if strings.ContainsAny(tlsCfg.ServerName, "\r\n\t /") {
+		c.add("transport.tls.server_name.invalid", "transport.tls.server_name", "",
+			"server_name contains invalid characters",
+			"remove whitespace, slashes and control characters from server_name")
+	}
+	if tlsCfg.InsecureSkipVerify {
+		c.add("transport.tls.insecure_skip_verify.forbidden", "transport.tls.insecure_skip_verify", "true",
+			"certificate verification is always on; insecure_skip_verify must be false",
+			"set transport.tls.insecure_skip_verify to false (or remove the key)")
+	}
+	switch tlsCfg.Fingerprint {
 	case "", FingerprintChrome, FingerprintGo:
 	default:
-		return fmt.Errorf(
-			"tls.fingerprint must be %q or %q, got %q",
-			FingerprintChrome,
-			FingerprintGo,
-			cfg.Fingerprint,
-		)
+		c.add("transport.tls.fingerprint.invalid", "transport.tls.fingerprint", tlsCfg.Fingerprint,
+			fmt.Sprintf("must be %q or %q", FingerprintChrome, FingerprintGo),
+			"set transport.tls.fingerprint to \"chrome\" (the default) or \"go\"")
 	}
+	checkTLSVersion(c, "transport.tls.min_version", tlsCfg.MinVersion)
+	checkTLSVersion(c, "transport.tls.max_version", tlsCfg.MaxVersion)
 
-	if cfg.CertFile != "" {
-		if err := validateFilePath(
-			"tls.cert_file",
-			cfg.CertFile,
-		); err != nil {
-			return err
+	checkAddress(c, "listen.address.invalid", "listen.address", cfg.Listen.Address)
+	if !cfg.Listen.AllowNonLoopback {
+		host, _, err := net.SplitHostPort(cfg.Listen.Address)
+		if err == nil && !net.ParseIP(host).IsLoopback() {
+			c.add("listen.address.loopback_required", "listen.address", cfg.Listen.Address,
+				"the local listener must bind a loopback IP unless listen.allow_non_loopback is true",
+				"bind a loopback address (e.g. 127.0.0.1) or set listen.allow_non_loopback to true")
 		}
 	}
-
-	if cfg.KeyFile != "" {
-		if err := validateFilePath(
-			"tls.key_file",
-			cfg.KeyFile,
-		); err != nil {
-			return err
-		}
+	if !strings.EqualFold(cfg.Listen.Protocol, "socks5") {
+		c.add("listen.protocol.unsupported", "listen.protocol", cfg.Listen.Protocol,
+			"only \"socks5\" is supported",
+			"set listen.protocol to \"socks5\" (or omit it: \"socks5\" is the default)")
 	}
 
-	if (cfg.CertFile == "") != (cfg.KeyFile == "") {
-
-		return fmt.Errorf(
-			"tls.cert_file and tls.key_file must be configured together",
-		)
+	pool := cfg.Session.Pool
+	if pool.MinSessions < 1 {
+		c.add("session.pool.min_sessions.positive", "session.pool.min_sessions", humanInt(pool.MinSessions),
+			"must be positive",
+			"set session.pool.min_sessions to at least 1 (4 is the default)")
 	}
+	if pool.MaxSessions < pool.MinSessions {
+		c.add("session.pool.sessions_order", "session.pool.max_sessions", humanInt(pool.MaxSessions),
+			fmt.Sprintf("must be at least session.pool.min_sessions (%d)", pool.MinSessions),
+			"raise session.pool.max_sessions or lower session.pool.min_sessions")
+	}
+	if pool.MaxSessions > maxPoolSessions {
+		c.add("session.pool.max_sessions.range", "session.pool.max_sessions", humanInt(pool.MaxSessions),
+			fmt.Sprintf("must not exceed %d", maxPoolSessions),
+			"set session.pool.max_sessions within the range")
+	}
+	if pool.MaxConcurrentStreams < 1 || pool.MaxConcurrentStreams > maxPoolStreams {
+		c.add("session.pool.max_concurrent_streams.range", "session.pool.max_concurrent_streams", humanInt(pool.MaxConcurrentStreams),
+			fmt.Sprintf("must be between 1 and %d", maxPoolStreams),
+			"set session.pool.max_concurrent_streams within the range (64 is the default)")
+	}
+	checkHeartbeat(c, cfg.Session.Heartbeat)
 
-	return nil
+	checkNetwork(c, cfg.Transport.Network)
+	checkNetworkRequired(c, cfg.Transport.Network)
+	checkFlow(c, cfg.Flow)
+	checkPadding(c, cfg.Transport.Padding, cfg.Flow.MaxFrameBytes)
+
+	return c.result("client")
 }
 
-func validateNetwork(cfg NetworkConfig) error {
-	values := []struct {
-		name  string
-		value int
-	}{
-		{"dial_timeout_seconds", cfg.DialTimeoutSeconds},
-		{"handshake_timeout_seconds", cfg.HandshakeTimeoutSeconds},
-		{"read_timeout_seconds", cfg.ReadTimeoutSeconds},
-		{"write_timeout_seconds", cfg.WriteTimeoutSeconds},
-		{"tcp_keepalive_seconds", cfg.TCPKeepaliveSeconds},
+// ---------------------------------------------------------------------------
+// Invariant validation for programmatic construction
+// (ApplyDefaults). This preserves the acceptance surface of
+// the former ApplyV2Defaults: the shared data-path invariants
+// (flow chain, frame chain, padding, stream-limit ranges that
+// used to live in the protocol section) are enforced, while
+// host-environment requirements (files, addresses, listeners)
+// are left to the file validators and the constructors' own
+// checks — adapters such as xray's build configurations whose
+// listener and key material are hosted elsewhere.
+// ---------------------------------------------------------------------------
+
+func validateServerInvariants(cfg *ServerConfig) error {
+	c := &collector{}
+	checkDeploymentID(c, cfg.Identity.DeploymentID)
+	s := cfg.Session
+	if s.MaxSessions < 1 || s.MaxSessions > maxAllowedSessions {
+		c.add("session.max_sessions.range", "session.max_sessions", humanInt(s.MaxSessions),
+			fmt.Sprintf("must be between 1 and %d", maxAllowedSessions),
+			"set session.max_sessions within the range (128 is the default)")
 	}
-
-	for _, item := range values {
-		if item.value < 0 {
-			return fmt.Errorf(
-				"network.%s cannot be negative",
-				item.name,
-			)
-		}
-
-		if item.value > 86400 {
-			return fmt.Errorf(
-				"network.%s exceeds 24 hours",
-				item.name,
-			)
-		}
+	if s.MaxConcurrentStreams < 1 || s.MaxConcurrentStreams > maxNegotiatedStreams {
+		c.add("session.max_concurrent_streams.range", "session.max_concurrent_streams", humanInt(s.MaxConcurrentStreams),
+			fmt.Sprintf("must be between 1 and %d (the upper bound is the negotiation layer's limit)", maxNegotiatedStreams),
+			"set session.max_concurrent_streams within the range (64 is the default)")
 	}
-
-	if cfg.DialTimeoutSeconds == 0 {
-
-		return fmt.Errorf(
-			"network.dial_timeout_seconds must be positive",
-		)
+	if s.MinProtocolVersion < 1 || s.MinProtocolVersion > 2 {
+		c.add("session.min_protocol_version.range", "session.min_protocol_version", humanInt(s.MinProtocolVersion),
+			"must be 1 or 2 (the supported protocol version range)",
+			"set session.min_protocol_version to 1 (the default) or 2")
 	}
-
-	if cfg.HandshakeTimeoutSeconds == 0 {
-		return fmt.Errorf(
-			"network.handshake_timeout_seconds must be positive",
-		)
-	}
-
-	return nil
+	checkFlow(c, cfg.Flow)
+	checkPadding(c, cfg.Transport.Padding, cfg.Flow.MaxFrameBytes)
+	return c.result("server")
 }
 
-func validateLogging(cfg LoggingConfig) error {
-	switch strings.ToLower(cfg.Level) {
-	case "debug", "info", "warn", "error":
-	default:
-		return fmt.Errorf(
-			"logging.level must be debug, info, warn or error",
-		)
-	}
-
-	if cfg.SummaryIntervalSeconds < 0 {
-		return fmt.Errorf(
-			"logging.summary_interval_seconds cannot be negative",
-		)
-	}
-
-	if cfg.SummaryIntervalSeconds > 86400 {
-		return fmt.Errorf(
-			"logging.summary_interval_seconds exceeds maximum of 86400",
-		)
-	}
-
-	return nil
+func validateClientInvariants(cfg *ClientConfig) error {
+	c := &collector{}
+	checkDeploymentID(c, cfg.Identity.DeploymentID)
+	checkFlow(c, cfg.Flow)
+	checkPadding(c, cfg.Transport.Padding, cfg.Flow.MaxFrameBytes)
+	return c.result("client")
 }
 
-func validateProtocol(cfg ProtocolConfig) error {
-	if cfg.MinVersion < 1 {
-		return fmt.Errorf(
-			"protocol.min_version must be positive",
-		)
-	}
-
-	if cfg.MinVersion > 2 {
-		return fmt.Errorf(
-			"protocol.min_version exceeds supported range (1-2)",
-		)
-	}
-
-	if cfg.MaxFrameSize < 1024 ||
-		cfg.MaxFrameSize > maxAllowedFrameSize {
-		return fmt.Errorf(
-			"protocol.max_frame_size must be between 1024 and %d",
-			maxAllowedFrameSize,
-		)
-	}
-
-	if cfg.MaxStreamsPerSession < 1 ||
-		cfg.MaxStreamsPerSession > maxNegotiatedStreams {
-		return fmt.Errorf(
-			"protocol.max_streams_per_session must be between 1 and %d (negotiation layer limit)",
-			maxNegotiatedStreams,
-		)
-	}
-
-	if cfg.MaxSessions < 1 ||
-		cfg.MaxSessions > maxAllowedSessions {
-		return fmt.Errorf(
-			"protocol.max_sessions must be between 1 and %d",
-			maxAllowedSessions,
-		)
-	}
-
-	if cfg.MaxBufferPerStream < 1024 ||
-		cfg.MaxBufferPerStream > maxAllowedBuffer {
-		return fmt.Errorf(
-			"protocol.max_buffer_per_stream is out of range",
-		)
-	}
-
-	if cfg.MaxBufferPerSession < cfg.MaxBufferPerStream {
-		return fmt.Errorf(
-			"protocol.max_buffer_per_session must be at least max_buffer_per_stream",
-		)
-
-	}
-
-	if cfg.MaxBufferPerSession > maxAllowedBuffer {
-		return fmt.Errorf(
-			"protocol.max_buffer_per_session exceeds %d",
-			maxAllowedBuffer,
-		)
-	}
-
-	return nil
-}
-
-func validateSession(cfg SessionConfig) error {
-	if cfg.IdleTimeoutSeconds < 0 {
-		return fmt.Errorf(
-			"session.idle_timeout_seconds cannot be negative",
-		)
-	}
-
-	if cfg.IdleTimeoutSeconds > maxNegotiatedIdleTimeoutSeconds {
-		return fmt.Errorf(
-			"session.idle_timeout_seconds must not exceed %d (negotiation layer limit)",
-			maxNegotiatedIdleTimeoutSeconds,
-		)
-	}
-
-	if cfg.MaxLifetimeSeconds < minSessionLifetime ||
-		cfg.MaxLifetimeSeconds > maxSessionLifetime {
-		return fmt.Errorf(
-			"session.max_lifetime_seconds must be between %d and %d",
-			minSessionLifetime,
-			maxSessionLifetime,
-		)
-	}
-
-	if cfg.ReuseLimit < 1 || cfg.ReuseLimit > 1000000 {
-		return fmt.Errorf(
-			"session.reuse_limit must be between 1 and 1000000",
-		)
-	}
-
-	if cfg.HeartbeatMinSeconds < 1 {
-		return fmt.Errorf(
-			"session.heartbeat_min_seconds must be positive",
-		)
-	}
-
-	if cfg.HeartbeatMaxSeconds < cfg.HeartbeatMinSeconds {
-		return fmt.Errorf(
-			"session.heartbeat_max_seconds cannot be smaller than heartbeat_min_seconds",
-		)
-	}
-
-	if cfg.HeartbeatMaxSeconds > maxHeartbeatInterval {
-		return fmt.Errorf(
-			"session.heartbeat_max_seconds exceeds %d",
-			maxHeartbeatInterval,
-		)
-	}
-
-	if cfg.HeartbeatMissLimit < 0 ||
-		cfg.HeartbeatMissLimit > maxHeartbeatMissLimit {
-		return fmt.Errorf(
-			"session.heartbeat_miss_limit must be between 0 and %d",
-			maxHeartbeatMissLimit,
-		)
-	}
-
-	return nil
-}
-
-func validateUDP(cfg UDPConfig) error {
-	if !cfg.Enabled {
-		return nil
-	}
-
-	if cfg.MaxDatagramSize < 512 ||
-		cfg.MaxDatagramSize > 65507 {
-		return fmt.Errorf(
-			"udp.max_datagram_size must be between 512 and 65507",
-		)
-	}
-
-	if cfg.IdleTimeoutSeconds < 1 ||
-		cfg.IdleTimeoutSeconds > 86400 {
-		return fmt.Errorf(
-			"udp.idle_timeout_seconds must be between 1 and 86400",
-		)
-
-	}
-
-	if cfg.MaxAssociations < 1 ||
-		cfg.MaxAssociations > 65536 {
-		return fmt.Errorf(
-			"udp.max_associations must be between 1 and 65536",
-		)
-	}
-
-	return nil
-}
+// ---------------------------------------------------------------------------
+// Exported validators (programmatic API parity with the
+// former ValidateServer / ValidateClient): validate a copy
+// with defaults applied, leaving the caller's value untouched.
+// ---------------------------------------------------------------------------
 
 // ValidateServer validates all server configuration fields.
 func ValidateServer(cfg *ServerConfig) error {
@@ -377,212 +579,8 @@ func ValidateServer(cfg *ServerConfig) error {
 	}
 
 	copyCfg := *cfg
-	cfg = &copyCfg
-	if err := cfg.ApplyV2Defaults(); err != nil {
-		return err
-	}
-
-	for i, prefix := range cfg.EgressAllow {
-		if !prefix.IsValid() || prefix.Addr().Is4In6() || prefix != prefix.Masked() {
-			return fmt.Errorf("egress_allow[%d] must be a canonical IPv4 or IPv6 CIDR", i)
-		}
-	}
-
-	if cfg.Fallback.Enabled {
-		address := cfg.Fallback.Address
-		if address == "" {
-			address = DefaultFallbackAddress
-		}
-		if err := validateAddress("fallback.address", address); err != nil {
-			return err
-		}
-	}
-
-	if err := validateAddress("listen", cfg.Listen); err != nil {
-		return err
-	}
-
-	if err := validateTLSCommon(cfg.TLS); err != nil {
-		return err
-	}
-
-	if err := validateFilePath(
-		"tls.cert_file",
-		cfg.TLS.CertFile,
-	); err != nil {
-		return err
-	}
-
-	if err := validateFilePath(
-		"tls.key_file",
-		cfg.TLS.KeyFile,
-	); err != nil {
-
-		return err
-	}
-
-	if err := validateFilePath(
-		"master_secret_file",
-		cfg.MasterSecretFile,
-	); err != nil {
-		return err
-	}
-
-	if len(cfg.Devices) == 0 {
-		return fmt.Errorf("at least one device must be configured")
-	}
-
-	if len(cfg.Devices) > maxDeviceID+1 {
-		return fmt.Errorf("maximum number of devices is %d", maxDeviceID+1)
-	}
-
-	seen := make(map[int]struct{}, len(cfg.Devices))
-
-	for _, device := range cfg.Devices {
-		if device.ID < minDeviceID || device.ID > maxDeviceID {
-			return fmt.Errorf(
-				"device ID %d is outside the range %d-%d",
-				device.ID,
-				minDeviceID,
-				maxDeviceID,
-			)
-		}
-
-		if _, exists := seen[device.ID]; exists {
-			return fmt.Errorf(
-				"duplicate device ID: %d",
-				device.ID,
-			)
-		}
-
-		seen[device.ID] = struct{}{}
-
-		if strings.TrimSpace(device.Name) == "" {
-			return fmt.Errorf(
-				"device %d name cannot be empty",
-				device.ID,
-			)
-		}
-
-		if device.Enabled {
-			if err := validateFilePath(
-				fmt.Sprintf("device %d public_key_file", device.ID),
-				device.PublicKeyFile,
-			); err != nil {
-				return err
-			}
-		}
-	}
-
-	if err := validateProtocol(cfg.Protocol); err != nil {
-		return err
-	}
-
-	if err := validateSession(cfg.Session); err != nil {
-		return err
-	}
-
-	// The negotiation layer (ServerSettings.Validate) requires
-	// the cumulative stream limit to cover the per-session
-	// concurrency limit; enforce the same relation here so the
-	// configuration is rejected at load time instead of failing
-	// every negotiation at runtime.
-	if cfg.Session.ReuseLimit < cfg.Protocol.MaxStreamsPerSession {
-		return fmt.Errorf(
-			"session.reuse_limit (%d) must be at least protocol.max_streams_per_session (%d): negotiation requires reuse_limit >= max_streams",
-			cfg.Session.ReuseLimit,
-			cfg.Protocol.MaxStreamsPerSession,
-		)
-	}
-
-	if err := validateNetwork(cfg.Network); err != nil {
-		return err
-	}
-
-	if err := validateUDP(cfg.UDP); err != nil {
-		return err
-	}
-
-	if err := validateLogging(cfg.Logging); err != nil {
-		return err
-
-	}
-
-	return nil
-}
-
-func validateLocalListen(local LocalConfig) error {
-	if err := validateAddress("local.listen", local.Listen); err != nil {
-		return err
-	}
-	host, _, _ := net.SplitHostPort(local.Listen)
-	// Require a literal so the bind cannot resolve to a different interface.
-	if !local.AllowNonLoopbackListen && !net.ParseIP(host).IsLoopback() {
-		return fmt.Errorf("local.listen requires a loopback IP unless local.allow_non_loopback_listen is true")
-	}
-	return nil
-}
-
-// defaultHeartbeatMinSeconds and defaultHeartbeatMaxSeconds
-// mirror session.DefaultHeartbeatMin/Max: the effective client
-// heartbeat interval when the corresponding session key is
-// absent. Validation checks the cross-field ordering against
-// these effective values so a partial configuration cannot
-// smuggle in an inverted interval that only fails when the
-// heartbeat controller is constructed at session setup.
-const (
-	defaultHeartbeatMinSeconds = 30
-	defaultHeartbeatMaxSeconds = 90
-)
-
-// validateClientSession validates the optional client session
-// (heartbeat) keys. All keys are optional; set keys follow the
-// same ranges as the server-side session heartbeat keys.
-func validateClientSession(cfg ClientSessionConfig) error {
-	if cfg.HeartbeatMinSeconds < 0 {
-		return fmt.Errorf(
-			"session.heartbeat_min_seconds cannot be negative",
-		)
-	}
-
-	if cfg.HeartbeatMaxSeconds < 0 {
-		return fmt.Errorf(
-			"session.heartbeat_max_seconds cannot be negative",
-		)
-	}
-
-	if cfg.HeartbeatMaxSeconds > maxHeartbeatInterval {
-		return fmt.Errorf(
-			"session.heartbeat_max_seconds exceeds %d",
-			maxHeartbeatInterval,
-		)
-	}
-
-	if cfg.HeartbeatMissLimit < 0 ||
-		cfg.HeartbeatMissLimit > maxHeartbeatMissLimit {
-		return fmt.Errorf(
-			"session.heartbeat_miss_limit must be between 0 and %d",
-			maxHeartbeatMissLimit,
-		)
-	}
-
-	minSeconds := cfg.HeartbeatMinSeconds
-	if minSeconds == 0 {
-		minSeconds = defaultHeartbeatMinSeconds
-	}
-
-	maxSeconds := cfg.HeartbeatMaxSeconds
-	if maxSeconds == 0 {
-		maxSeconds = defaultHeartbeatMaxSeconds
-	}
-
-	if maxSeconds < minSeconds {
-		return fmt.Errorf(
-			"session.heartbeat_max_seconds cannot be smaller than heartbeat_min_seconds",
-		)
-	}
-
-	return nil
+	copyCfg.resolveDefaults()
+	return validateServer(&copyCfg, nil)
 }
 
 // ValidateClient validates all client configuration fields.
@@ -592,112 +590,6 @@ func ValidateClient(cfg *ClientConfig) error {
 	}
 
 	copyCfg := *cfg
-	cfg = &copyCfg
-	if err := cfg.ApplyV2Defaults(); err != nil {
-		return err
-	}
-
-	if err := validateAddress("server", cfg.Server); err != nil {
-		return err
-	}
-
-	if !cfg.TLS.Enabled {
-		return fmt.Errorf("TLS must be enabled")
-	}
-
-	if err := validateTLSCommon(cfg.TLS); err != nil {
-		return err
-	}
-
-	if strings.TrimSpace(cfg.TLS.ServerName) == "" {
-		return fmt.Errorf("tls.server_name cannot be empty")
-	}
-
-	if strings.ContainsAny(cfg.TLS.ServerName, "\r\n\t /") {
-		return fmt.Errorf("tls.server_name contains invalid characters")
-	}
-
-	if cfg.TLS.RootCAFile == "" {
-		// An empty RootCAFile means the operating system's
-		// trusted certificate pool will be used.
-	} else if err := validateFilePath(
-		"tls.root_ca_file",
-		cfg.TLS.RootCAFile,
-	); err != nil {
-		return err
-	}
-
-	if cfg.Device.ID < minDeviceID ||
-		cfg.Device.ID > maxDeviceID {
-		return fmt.Errorf(
-			"device.id must be between %d and %d",
-			minDeviceID,
-			maxDeviceID,
-		)
-	}
-
-	if err := validateFilePath(
-		"device.private_key_file",
-		cfg.Device.PrivateKeyFile,
-	); err != nil {
-		return err
-	}
-
-	if err := validateFilePath(
-		"master_secret_file",
-		cfg.MasterSecretFile,
-	); err != nil {
-		return err
-	}
-
-	if err := validateLocalListen(cfg.Local); err != nil {
-		return err
-	}
-
-	if strings.ToLower(cfg.Local.Protocol) != "socks5" {
-		return fmt.Errorf(
-			"local.protocol currently supports only socks5",
-		)
-	}
-
-	pool := cfg.SessionPool
-
-	if pool.MinSessions < 1 {
-		return fmt.Errorf(
-			"session_pool.min_sessions must be positive",
-		)
-	}
-
-	if pool.MaxSessions < pool.MinSessions {
-		return fmt.Errorf(
-			"session_pool.max_sessions cannot be smaller than min_sessions",
-		)
-	}
-
-	if pool.MaxSessions > 64 {
-		return fmt.Errorf(
-			"session_pool.max_sessions cannot exceed 64",
-		)
-	}
-
-	if pool.MaxStreamsPerSession < 1 ||
-		pool.MaxStreamsPerSession > maxAllowedStreams {
-		return fmt.Errorf(
-			"session_pool.max_streams_per_session is out of range",
-		)
-	}
-
-	if err := validateClientSession(cfg.Session); err != nil {
-		return err
-	}
-
-	if err := validateNetwork(cfg.Network); err != nil {
-		return err
-	}
-
-	if err := validateLogging(cfg.Logging); err != nil {
-		return err
-	}
-
-	return nil
+	copyCfg.resolveDefaults()
+	return validateClient(&copyCfg, nil)
 }

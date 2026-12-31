@@ -100,47 +100,54 @@ func TestUDPAssociationColdPool(t *testing.T) {
 	keyPath := writeUDPTestFile(t, dir, "server.key",
 		pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: caKeyDER}))
 
-	protocolCfg := lconfig.ProtocolConfig{
-		InitialStreamWindow:   262144,
-		InitialSessionWindow:  4194304,
-		DataFrameSize:         16384,
-		MultiStreamFrameSize:  8192,
-		SingleStreamFrameSize: 65536,
-		MinVersion:            1,
-		MaxFrameSize:          1048576,
-		MaxStreamsPerSession:  64,
-		MaxSessions:           128,
-		MaxBufferPerStream:    1048576,
-		MaxBufferPerSession:   16777216,
+	flowCfg := lconfig.FlowConfig{
+		StreamWindowBytes:      262144,
+		SessionWindowBytes:     4194304,
+		DataFrameBytes:         16384,
+		MultiStreamFrameBytes:  8192,
+		SingleStreamFrameBytes: 65536,
+		MaxFrameBytes:          1048576,
+		MaxStreamBufferBytes:   1048576,
+		MaxSessionBufferBytes:  16777216,
+		RelayBufferBytes:       262144,
 	}
-	paddingCfg := lconfig.PaddingConfig{Mode: "sustained", ChaffSize: 64, IdleMinSeconds: 8, IdleMaxSeconds: 20, MaxOverheadPercent: 25}
+	paddingCfg := lconfig.PaddingConfig{Mode: "sustained", ChaffBytes: 64, IdleMinSeconds: 8, IdleMaxSeconds: 20, MaxOverheadPercent: 25}
 	networkCfg := lconfig.NetworkConfig{DialTimeoutSeconds: 5, HandshakeTimeoutSeconds: 5, TCPKeepaliveSeconds: 60}
 
 	serverCfg := &lconfig.ServerConfig{
-		DeploymentID:     "test",
-		RelayBufferSize:  262144,
-		Padding:          paddingCfg,
-		MasterSecretFile: masterPath,
-		Devices: []lconfig.DeviceConfig{
-			{ID: 1, Name: "pc", Enabled: true, PublicKeyFile: pubPath},
+		Identity: lconfig.ServerIdentity{
+			DeploymentID:     "test",
+			MasterSecretFile: masterPath,
+			Devices: []lconfig.DeviceConfig{
+				{ID: 1, Name: "pc", Enabled: true, PublicKeyFile: pubPath},
+			},
 		},
-		Protocol: protocolCfg,
-		Session: lconfig.SessionConfig{
-			IdleTimeoutSeconds:  300,
-			MaxLifetimeSeconds:  21600,
-			ReuseLimit:          512,
-			HeartbeatMinSeconds: 30,
-			HeartbeatMaxSeconds: 90,
+		Flow: flowCfg,
+		Session: lconfig.ServerSessionConfig{
+			IdleTimeoutSeconds:   300,
+			MaxLifetimeSeconds:   21600,
+			MaxSessions:          128,
+			MaxConcurrentStreams: 64,
+			MinProtocolVersion:   1,
+			MaxTotalStreams:      512,
+			Heartbeat: lconfig.HeartbeatConfig{
+				MinIntervalSeconds: 30,
+				MaxIntervalSeconds: 90,
+				MaxMisses:          3,
+			},
 		},
-		Network: networkCfg,
-		TLS: lconfig.TLSConfig{
-			CertFile:   certPath,
-			KeyFile:    keyPath,
-			MinVersion: "1.3",
-			MaxVersion: "1.3",
+		Transport: lconfig.ServerTransport{
+			Network: networkCfg,
+			Padding: paddingCfg,
+			TLS: lconfig.ServerTLSConfig{
+				CertFile:   certPath,
+				KeyFile:    keyPath,
+				MinVersion: "1.3",
+				MaxVersion: "1.3",
+			},
 		},
 	}
-	serverTLS, err := ltransport.NewServerTLSConfig(serverCfg.TLS)
+	serverTLS, err := ltransport.NewServerTLSConfig(serverCfg.Transport.TLS)
 	if err != nil {
 		t.Fatalf("server TLS: %v", err)
 	}
@@ -160,34 +167,41 @@ func TestUDPAssociationColdPool(t *testing.T) {
 	})
 
 	clientCfg := &lconfig.ClientConfig{
-		DeploymentID:     "test",
-		RelayBufferSize:  262144,
-		Padding:          paddingCfg,
-		Protocol:         protocolCfg,
-		Server:           ln.Addr().String(),
-		MasterSecretFile: masterPath,
-		Network:          networkCfg,
-		TLS: lconfig.TLSConfig{
-			Enabled:    true,
-			ServerName: "localhost",
-			RootCAFile: certPath,
-			MinVersion: "1.3",
-			MaxVersion: "1.3",
+		Server: lconfig.ServerTargetConfig{Address: ln.Addr().String()},
+		Identity: lconfig.ClientIdentity{
+			DeploymentID:     "test",
+			MasterSecretFile: masterPath,
+			Device: lconfig.ClientDeviceConfig{
+				ID:             1,
+				PrivateKeyFile: privPath,
+			},
 		},
-		// Mirror the production outbound: prewarm disabled, so
-		// the pool starts cold and sessions only appear on
-		// demand.
-		SessionPool: lconfig.SessionPoolConfig{
-			MinSessions:          4,
-			MaxSessions:          4,
-			MaxStreamsPerSession: 64,
-			Prewarm:              false,
+		Flow: flowCfg,
+		Transport: lconfig.ClientTransport{
+			Network: networkCfg,
+			Padding: paddingCfg,
+			TLS: lconfig.ClientTLSConfig{
+				Enabled:    true,
+				ServerName: "localhost",
+				RootCAFile: certPath,
+				MinVersion: "1.3",
+				MaxVersion: "1.3",
+			},
+		},
+		Session: lconfig.ClientSessionConfig{
+			// Mirror the production outbound: prewarm
+			// disabled, so the pool starts cold and sessions
+			// only appear on demand.
+			Pool: lconfig.PoolConfig{
+				MinSessions:          4,
+				MaxSessions:          4,
+				MaxConcurrentStreams: 64,
+				Prewarm:              false,
+			},
 		},
 	}
-	clientCfg.Device.ID = 1
-	clientCfg.Device.PrivateKeyFile = privPath
 
-	clientTLS, err := ltransport.NewClientTLSConfig(clientCfg.TLS)
+	clientTLS, err := ltransport.NewClientTLSConfig(clientCfg.Transport.TLS)
 	if err != nil {
 		t.Fatalf("client TLS: %v", err)
 	}

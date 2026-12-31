@@ -14,10 +14,22 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/xtls/xray-core/proxy/lantls/internal/config"
 	"github.com/xtls/xray-core/proxy/lantls/internal/egress"
 	"github.com/xtls/xray-core/proxy/lantls/internal/metrics"
 	"github.com/xtls/xray-core/proxy/lantls/internal/protocol"
 )
+
+// pendingLimitOrDefault resolves a session's async pending
+// stream budget: the configured value when the options carry
+// one (the server's resolved session.open.max_pending_streams),
+// else the mechanism default.
+func pendingLimitOrDefault(limit int) int {
+	if limit > 0 {
+		return limit
+	}
+	return defaultMaxAsyncPendingStreams
+}
 
 var (
 	ErrSessionClosed       = errors.New("session is closed")
@@ -49,8 +61,15 @@ const (
 	// a stream whose CONNECTED (or RST) never arrives is reset
 	// locally once it expires, so a lost terminal frame cannot
 	// leave the opener waiting forever.
-	defaultMaxAsyncPendingStreams = 32
-	defaultAsyncPendingTimeout    = 30 * time.Second
+	//
+	// The values are the configuration package's mechanism
+	// constants (the pending count is the default of the
+	// session.open.max_pending_streams key; the timeout is a
+	// fixed mechanism parameter), aliased — not restated — so
+	// the reference documentation generated from the config
+	// package cannot drift from the runtime.
+	defaultMaxAsyncPendingStreams = config.DefaultOpenMaxPendingStreams
+	defaultAsyncPendingTimeout    = config.OpenPendingTimeoutSeconds * time.Second
 
 	// maxAsyncPendingBufferedBytesPerStream caps how much
 	// early data one pending stream may hold against the
@@ -82,7 +101,7 @@ const (
 	// bounded per stream by the 64KiB optimistic hard cap
 	// (maxOptimisticUnconfirmedBytes) and in aggregate by
 	// the negotiated session window — a separate envelope.
-	defaultMaxAsyncPendingBufferedBytes = 256 << 10
+	defaultMaxAsyncPendingBufferedBytes = config.OpenAcceptedStreamBufferBytes
 
 	// maxOptimisticUnconfirmedBytes caps how much data one
 	// stream may send in the local optimistic phase — after
@@ -99,7 +118,7 @@ const (
 	// of magnitude while bounding the per-stream waste, and
 	// 32 concurrent optimistic streams waste at most 2MiB,
 	// one eighth of the production session window.
-	maxOptimisticUnconfirmedBytes = 64 << 10
+	maxOptimisticUnconfirmedBytes = config.OpenLocalPendingBufferBytes
 
 	// maxRejectedStreamIDs is the soft bound of the accepting
 	// side's rejected-stream record (see Session.rejected),
@@ -615,7 +634,7 @@ func newConfiguredSession(conn net.Conn, codec *protocol.CommandCodec, maxFrameS
 		streams: make(map[uint32]*Stream),
 		pending: make(map[uint32]chan synResult),
 
-		asyncPendingLimit:   defaultMaxAsyncPendingStreams,
+		asyncPendingLimit:   pendingLimitOrDefault(options.asyncPendingLimit),
 		asyncPendingTimeout: defaultAsyncPendingTimeout,
 		forwardGrace:        sessionDrainGrace,
 
