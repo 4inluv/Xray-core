@@ -1,6 +1,9 @@
 package metrics
 
-import "sync/atomic"
+import (
+	"sync"
+	"sync/atomic"
+)
 
 // Counters contains process-wide metrics.
 //
@@ -43,24 +46,24 @@ type Counters struct {
 	// so resource bounds during slow-dial bursts can be proven
 	// from readings instead of inferred from after-the-fact
 	// probes.
-	asyncHandlersActive       atomic.Int64
-	asyncDialsActive          atomic.Int64
-	asyncPendingBufferedBytes atomic.Int64
-
-	// Interval peaks for the three async gauges above: the
-	// maximum value each gauge reached since the previous
-	// summary snapshot took (and re-seeded) them. The gauges
-	// themselves move at millisecond scale while the summary
-	// interval is hundreds of seconds, so a point-in-time read
-	// almost never catches a transient; the peaks make async
-	// activity visible in the summary without changing the
-	// gauges' semantics. Snapshot reads them non-destructively;
+	// Each gauge is paired with an interval peak: the maximum
+	// value the gauge reached since the previous summary
+	// snapshot took (and re-seeded) it. The gauges themselves
+	// move at millisecond scale while the summary interval is
+	// hundreds of seconds, so a point-in-time read almost never
+	// catches a transient; the peaks make async activity
+	// visible in the summary without changing the gauges'
+	// semantics. A gauge and its peak form one gaugeGroup:
+	// adjusting, peak recording and the summary take/re-seed
+	// are serialized by the group's own mutex, so the three
+	// operations are linearizable against each other (see
+	// gaugeGroup). Snapshot reads them non-destructively;
 	// SnapshotForSummary takes them (see its doc). Synced from
 	// the lantls repository; the client never emits summaries,
 	// so the peaks are inert on this side.
-	asyncHandlersPeak             atomic.Int64
-	asyncDialsPeak                atomic.Int64
-	asyncPendingBufferedBytesPeak atomic.Int64
+	asyncHandlers        gaugeGroup
+	asyncDials           gaugeGroup
+	asyncPendingBuffered gaugeGroup
 
 	// Frame metrics.
 	framesReceived atomic.Uint64
@@ -244,13 +247,35 @@ func addCounter(counter *atomic.Uint64, n uint64) {
 	counter.Add(n)
 }
 
-// adjustGauge adjusts a non-negative gauge and returns the
-// resulting value.
-//
-// The result is clamped to [0, MaxInt64].
-
-// This avoids negative active-resource counts when cleanup
+// clampGaugeValue computes the result of adjusting a
+// non-negative gauge by delta, clamped to [0, MaxInt64]. The
+// clamp avoids negative active-resource counts when cleanup
 // operations race with shutdown or duplicate callbacks.
+func clampGaugeValue(current, delta int64) int64 {
+	switch {
+	case delta > 0:
+		if current > maxInt64-delta {
+			return maxInt64
+		}
+
+		return current + delta
+
+	case delta < 0:
+		if delta == -maxInt64-1 {
+			return 0
+		} else if current < -delta {
+			return 0
+		}
+
+		return current + delta
+
+	default:
+		return current
+	}
+}
+
+// adjustGauge adjusts a non-negative gauge and returns the
+// resulting value, clamped as clampGaugeValue describes.
 func adjustGauge(
 	gauge *atomic.Int64,
 	delta int64,
@@ -262,25 +287,7 @@ func adjustGauge(
 	for {
 		current := gauge.Load()
 
-		var next int64
-
-		switch {
-		case delta > 0:
-			if current > maxInt64-delta {
-				next = maxInt64
-			} else {
-				next = current + delta
-			}
-
-		case delta < 0:
-			if delta == -maxInt64-1 {
-				next = 0
-			} else if current < -delta {
-				next = 0
-			} else {
-				next = current + delta
-			}
-		}
+		next := clampGaugeValue(current, delta)
 
 		if gauge.CompareAndSwap(current, next) {
 			return next
@@ -289,23 +296,81 @@ func adjustGauge(
 	}
 }
 
-// recordPeak raises an interval-peak gauge to value if value is
-// larger than the peak observed so far. Every value a gauge
-// reaches is produced by exactly one adjustGauge call, and that
-// call records its own result here, so the maximum the gauge
-// ever held is always offered to the peak at least once.
-func recordPeak(peak *atomic.Int64, value int64) {
-	for {
-		current := peak.Load()
+// gaugeGroup couples one async gauge with its interval peak
+// under a single short mutex: one synchronization domain per
+// group, never shared across groups.
+//
+// Adjusting the gauge, recording the value it reached into the
+// peak, and taking/re-seeding the peak for a summary are all
+// performed inside this one critical section, so they are
+// linearizable: every adjustment is ordered entirely before or
+// entirely after any take. A take therefore returns the maximum
+// level the gauge held at any point since the previous take,
+// and the peak it leaves behind starts from exactly the level
+// in effect at the take — no adjustment that linearized before
+// the take can be overwritten by the re-seed, and none that
+// linearizes after it can be attributed to the interval that
+// just closed.
+//
+// The critical section covers only O(1) arithmetic on the two
+// values; the mutex is never held across a caller's slow path,
+// and the call sites (stream open/close accounting) stay a
+// single short call.
+type gaugeGroup struct {
+	mu    sync.Mutex
+	value int64
+	peak  int64
+}
 
-		if value <= current {
-			return
-		}
+// asyncGaugeTakeHook, when non-nil, is invoked by
+// gaugeGroup.take while the group mutex is held, before the
+// peak is read. It exists so tests can deterministically
+// interleave a racing adjustment with a summary take (see
+// async_peak_boundary_test.go); it is nil outside tests and
+// must never be set by production code.
+var asyncGaugeTakeHook func()
 
-		if peak.CompareAndSwap(current, value) {
-			return
-		}
+// adjust applies delta to the gauge, records the resulting
+// value into the interval peak, and returns the result.
+func (g *gaugeGroup) adjust(delta int64) int64 {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	g.value = clampGaugeValue(g.value, delta)
+
+	if g.value > g.peak {
+		g.peak = g.value
 	}
+
+	return g.value
+}
+
+// get returns the current gauge value and the interval peak
+// observed so far, without disturbing either.
+func (g *gaugeGroup) get() (value, peak int64) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	return g.value, g.peak
+}
+
+// take returns the current gauge value and the interval peak,
+// and re-seeds the peak with the gauge's current value, all in
+// the group's one critical section: the next interval starts
+// from exactly the level in effect at this take.
+func (g *gaugeGroup) take() (value, peak int64) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	if asyncGaugeTakeHook != nil {
+		asyncGaugeTakeHook()
+	}
+
+	value = g.value
+	peak = g.peak
+	g.peak = g.value
+
+	return value, peak
 }
 
 // IncAcceptedConnections records an accepted TCP connection.
@@ -458,9 +523,7 @@ func (c *Counters) AddAsyncHandlers(delta int64) {
 		return
 	}
 
-	if next := adjustGauge(&c.asyncHandlersActive, delta); delta > 0 {
-		recordPeak(&c.asyncHandlersPeak, next)
-	}
+	c.asyncHandlers.adjust(delta)
 }
 
 // AddAsyncDials adjusts the gauge of async-open establishment
@@ -475,9 +538,7 @@ func (c *Counters) AddAsyncDials(delta int64) {
 		return
 	}
 
-	if next := adjustGauge(&c.asyncDialsActive, delta); delta > 0 {
-		recordPeak(&c.asyncDialsPeak, next)
-	}
+	c.asyncDials.adjust(delta)
 }
 
 // AddAsyncPendingBufferedBytes adjusts the gauge of early-data
@@ -488,9 +549,7 @@ func (c *Counters) AddAsyncPendingBufferedBytes(delta int64) {
 		return
 	}
 
-	if next := adjustGauge(&c.asyncPendingBufferedBytes, delta); delta > 0 {
-		recordPeak(&c.asyncPendingBufferedBytesPeak, next)
-	}
+	c.asyncPendingBuffered.adjust(delta)
 }
 
 // IncFramesReceived records an incoming protocol frame.
@@ -704,6 +763,10 @@ func (c *Counters) Snapshot() Snapshot {
 		return Snapshot{}
 	}
 
+	handlersValue, handlersPeak := c.asyncHandlers.get()
+	dialsValue, dialsPeak := c.asyncDials.get()
+	bufferedValue, bufferedPeak := c.asyncPendingBuffered.get()
+
 	return Snapshot{
 		AcceptedConnections: c.acceptedConnections.Load(),
 		RejectedConnections: c.rejectedConnections.Load(),
@@ -725,13 +788,13 @@ func (c *Counters) Snapshot() Snapshot {
 		StreamsReset:  c.streamsReset.Load(),
 		ActiveStreams: c.activeStreams.Load(),
 
-		AsyncHandlersActive:       c.asyncHandlersActive.Load(),
-		AsyncDialsActive:          c.asyncDialsActive.Load(),
-		AsyncPendingBufferedBytes: c.asyncPendingBufferedBytes.Load(),
+		AsyncHandlersActive:       handlersValue,
+		AsyncDialsActive:          dialsValue,
+		AsyncPendingBufferedBytes: bufferedValue,
 
-		AsyncHandlersPeak:             c.asyncHandlersPeak.Load(),
-		AsyncDialsPeak:                c.asyncDialsPeak.Load(),
-		AsyncPendingBufferedBytesPeak: c.asyncPendingBufferedBytesPeak.Load(),
+		AsyncHandlersPeak:             handlersPeak,
+		AsyncDialsPeak:                dialsPeak,
+		AsyncPendingBufferedBytesPeak: bufferedPeak,
 
 		FramesReceived: c.framesReceived.Load(),
 		FramesSent:     c.framesSent.Load(),
@@ -763,9 +826,11 @@ func (c *Counters) Snapshot() Snapshot {
 // emission. It behaves like Snapshot except for the three async
 // interval peaks: each peak field carries the maximum its gauge
 // reached since the previous SnapshotForSummary call, and the
-// stored peak is atomically re-seeded with the gauge's current
-// value so the next interval starts from the level in effect at
-// this boundary.
+// stored peak is re-seeded with the gauge's current value so
+// the next interval starts from the level in effect at this
+// boundary. For each group the gauge value reported here is
+// read in the same critical section as its take, so the two
+// are consistent at the boundary.
 //
 // Re-seeding with the current value (rather than zero) is
 // deliberate: the peak means "the highest level in effect during
@@ -775,9 +840,18 @@ func (c *Counters) Snapshot() Snapshot {
 // interval it spans. Resetting to zero would hide a sustained
 // level in any interval where the gauge never rises further.
 //
-// A spike racing the take may be attributed to the following
-// interval instead of this one, but it is never lost: the
-// adjust that produced it records it into the fresh peak.
+// The take is linearizable against adjustments (see gaugeGroup):
+// an adjustment is ordered entirely before or entirely after
+// the take, so the interval a spike is attributed to is exactly
+// the one in which its adjustment linearized, and the re-seed
+// can never overwrite a peak recorded by an adjustment that
+// linearized before the take. (An earlier implementation read
+// the gauge and swapped the peak as two separate atomic steps;
+// an adjustment landing between them had its recorded peak
+// overwritten by the stale re-seed, so a level sustained for a
+// whole following interval could report a peak of zero. The
+// per-group mutex is the correction; see
+// async_peak_boundary_test.go.)
 //
 // A nil receiver returns a zero-valued snapshot.
 func (c *Counters) SnapshotForSummary() Snapshot {
@@ -787,12 +861,12 @@ func (c *Counters) SnapshotForSummary() Snapshot {
 
 	snap := c.Snapshot()
 
-	snap.AsyncHandlersPeak = c.asyncHandlersPeak.Swap(
-		c.asyncHandlersActive.Load())
-	snap.AsyncDialsPeak = c.asyncDialsPeak.Swap(
-		c.asyncDialsActive.Load())
-	snap.AsyncPendingBufferedBytesPeak = c.asyncPendingBufferedBytesPeak.Swap(
-		c.asyncPendingBufferedBytes.Load())
+	snap.AsyncHandlersActive, snap.AsyncHandlersPeak =
+		c.asyncHandlers.take()
+	snap.AsyncDialsActive, snap.AsyncDialsPeak =
+		c.asyncDials.take()
+	snap.AsyncPendingBufferedBytes, snap.AsyncPendingBufferedBytesPeak =
+		c.asyncPendingBuffered.take()
 
 	return snap
 }
